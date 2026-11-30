@@ -140,3 +140,18 @@ Source: [ArdaGen/STEM-Automated-Nanoparticle-Analysis-YOLOv8-SAM](https://github
 - On clean, dispersed TEM samples (the common lab-report case) Tallygrain already lands within a few percent of the known size.
 - Next fixes in order of payoff: ~~background flattening~~ (done, see top), a **size filter or two-population view** (bimodal grids), and an **ML segmentation model** for particles on supports.
 - Caveat: nominal sizes are the supplier's figure, not a per-particle measurement, and the 20 nm and clean 50 nm sets are only 7 images. Treat these as early evidence, not a validation.
+
+## Auto-detecting bright vs dark particles (threshold mode)
+
+When you open your own image, Tallygrain now guesses whether the particles are brighter or darker than the background and sets the "Particles appear" toggle. Before this, the toggle stayed on Bright, so dark-particle TEM images (the usual bright-field case) segmented the background instead. Built-in samples keep their preset.
+
+How it guesses (`detectPolarity` in `js/analysis.js`): split the image into bright and dark with Otsu's threshold. The background is usually one connected sheet and the particles are separate blobs, so if one class is clearly more connected (largest-region share differs by at least 0.6), that class is the background. If not (dense packing or a textured support makes both connected), use the skew of the brightness histogram: the background is the big peak and the particles are the tail.
+
+| Test set | Correct with auto-detect | Correct with the old fixed "Bright" |
+|---|---|---|
+| Built-in samples | 5/5 | 5/5 |
+| Commercial Au TEM (dark particles) | 20/20 | 0/20 |
+| Supported catalysts, STEM (bright) | 32/33 | 33/33 |
+| EMPS paper figures (mixed; truth from the masks) | 82/99 | 36/99 |
+
+Caveat: the 0.6 cut-off was chosen on these same images, so the numbers are optimistic. Misses are mostly dense or hollow/porous particles, where even a person has to look twice. The toggle always overrides the guess, and the app says "unsure" when the two cues disagree weakly.
