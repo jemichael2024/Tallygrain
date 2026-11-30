@@ -401,7 +401,54 @@
     };
   }
 
-  const api = { analyze, summarize, percentile, otsu, autoBgCell, chooseModel };
+  /* Guess whether particles are brighter or darker than the background (threshold mode only).
+     Split the (blurred) image into two classes with Otsu's threshold, then ask which class looks like
+     "the background": the background is one big connected sheet, while particles are many separate
+     blobs. For each class we take the share of its pixels that sit in its single largest connected
+     region. If one class is clearly more connected (shares differ by >= 0.6), it is the background.
+     Otherwise (dense packing or a textured support makes both classes connected) we use the skewness
+     of the brightness histogram: the background is the big peak and the particles form the long tail,
+     so a tail towards bright (positive skew) means bright particles.
+     The 0.6 cut-off was picked on the bench test sets (see docs/accuracy.md), so treat it as tuned.
+     Returns { bright, confident, by, giantBright, giantDark, skew }. */
+  function detectPolarity(rgba, w, h, cropPct) {
+    const crop = Math.max(0, Math.min(40, cropPct || 0));
+    const hEff = Math.max(1, Math.floor(h * (1 - crop / 100)));
+    // Work on a copy at most ~512 px wide: polarity does not need full resolution.
+    const f = Math.max(1, Math.ceil(Math.max(w, hEff) / 512)), sw = Math.max(1, Math.floor(w / f)), sh = Math.max(1, Math.floor(hEff / f));
+    const small = new Float32Array(sw * sh);
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+      let s = 0;
+      for (let dy = 0; dy < f; dy++) for (let dx = 0; dx < f; dx++) {
+        const i = 4 * ((y * f + dy) * w + (x * f + dx));
+        s += 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+      }
+      small[y * sw + x] = s / (f * f);
+    }
+    const bl = blur3(small, sw, sh), n = sw * sh, thr = otsu(bl, n);
+    const giant = isBright => {
+      const m = new Uint8Array(n); let cnt = 0;
+      for (let i = 0; i < n; i++) { m[i] = isBright ? (bl[i] > thr ? 1 : 0) : (bl[i] > thr ? 0 : 1); cnt += m[i]; }
+      if (!cnt) return { share: 0, cnt };
+      const cc = labelComponents(m, sw, sh), sizes = new Int32Array(cc.n + 1);
+      for (let i = 0; i < n; i++) sizes[cc.labels[i]]++;
+      let big = 0; for (let k = 1; k <= cc.n; k++) if (sizes[k] > big) big = sizes[k];
+      return { share: big / cnt, cnt };
+    };
+    const gB = giant(true), gD = giant(false);
+    const diff = gD.share - gB.share;   // > 0: the dark class is the connected sheet, so particles are bright
+    let mean = 0; for (let i = 0; i < n; i++) mean += bl[i]; mean /= n;
+    let m2 = 0, m3 = 0; for (let i = 0; i < n; i++) { const d = bl[i] - mean; m2 += d * d; m3 += d * d * d; }
+    m2 /= n; m3 /= n;
+    const skew = m2 > 0 ? m3 / Math.pow(m2, 1.5) : 0;
+    const byShape = Math.abs(diff) >= 0.6;
+    const bright = byShape ? diff > 0 : skew > 0;
+    // "confident" = both cues agree, or one of them is strong.
+    const confident = (diff > 0) === (skew > 0) || byShape || Math.abs(skew) > 0.5;
+    return { bright, confident, by: byShape ? 'shape' : 'skew', giantBright: gB.share, giantDark: gD.share, skew };
+  }
+
+  const api = { analyze, summarize, percentile, otsu, autoBgCell, chooseModel, detectPolarity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TallygrainAnalysis = api;
 })(typeof window !== 'undefined' ? window : this);

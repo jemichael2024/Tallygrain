@@ -67,6 +67,7 @@
     $('barNm').value = s.barNm; $('barPx').value = s.barPx; $('crop').value = s.crop;
     $('minArea').value = s.minArea; $('elong').value = s.elong; $('solid').value = s.solid != null ? s.solid : 0.85;
     setPolarity(s.bright !== false);
+    $('polAuto').textContent = '';
     setMethod(s.method || 'threshold');
     $('autoThr').checked = true; $('thr').disabled = true;
   }
@@ -118,7 +119,10 @@
     img.onload = () => {
       truth = null; drawImage(img); URL.revokeObjectURL(url);
       $('sample').value = '';
-      setSettings({ barNm: $('barNm').value, barPx: $('barPx').value, crop: 8, bright: bright, minArea: 20, elong: 1.5, method });  // keep the chosen method
+      // Guess whether particles are bright or dark; the Bright/Dark buttons still override it.
+      const pol = A.detectPolarity(sctx.getImageData(0, 0, src.width, src.height).data, src.width, src.height, 8);
+      setSettings({ barNm: $('barNm').value, barPx: $('barPx').value, crop: 8, bright: pol.bright, minArea: 20, elong: 1.5, method });  // keep the chosen method
+      $('polAuto').textContent = 'Auto-detected: ' + (pol.bright ? 'bright' : 'dark') + ' particles' + (pol.confident ? '.' : ' (unsure, check the outlines).') + ' Click to change.';
       afterLoad(file.name);
       detectScale();
     };
@@ -443,7 +447,7 @@
     bright = isBright;
     $('polarity').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String((b.dataset.v === 'bright') === isBright)));
   }
-  $('polarity').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setPolarity(b.dataset.v === 'bright'); run(); });
+  $('polarity').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setPolarity(b.dataset.v === 'bright'); $('polAuto').textContent = ''; run(); });
   $('autoThr').addEventListener('change', () => { $('thr').disabled = $('autoThr').checked; run(); });
   $('thr').addEventListener('input', () => { $('thrVal').textContent = $('thr').value; schedule(); });
   ['barNm', 'barPx', 'minArea', 'elong', 'solid', 'crop', 'splitStrength', 'bgCell'].forEach(id => $(id).addEventListener('input', schedule));
