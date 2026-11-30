@@ -28,6 +28,7 @@
   let truth = null;
   let bright = true;
   let method = 'threshold';     // 'threshold' or 'ai'
+  let texture = 'auto';         // textured-support mode: 'auto', 'on' or 'off'
   let prob = null, probFor = null, modelBusy = false, modelMs = 0;
   // Two models: 'supported' (catalyst supports) and 'dispersed' (clean film). aiModel is 'auto' or one of them.
   const MODELS = { supported: 'models/tallygrain-unet.onnx', dispersed: 'models/tallygrain-unet-dispersed.onnx' };
@@ -69,6 +70,7 @@
     setPolarity(s.bright !== false);
     $('polAuto').textContent = '';
     setMethod(s.method || 'threshold');
+    setTexture(s.texture || 'auto');
     $('autoThr').checked = true; $('thr').disabled = true;
   }
 
@@ -265,8 +267,18 @@
       split: $('split').checked,
       splitStrength: Math.max(0.3, Math.min(2, +$('splitStrength').value || 1)),
       prob: method === 'ai' ? prob : null,
+      texture,
+      textureOpt: { kHi: Math.max(1.5, Math.min(8, +$('texSens').value || 3)) },
       excluded
     });
+    if (method !== 'ai') {
+      // Textured-support mode replaces the global threshold, so hide the controls that do not apply.
+      $('globalThr').hidden = result.textured;
+      $('texSensRow').hidden = !result.textured;
+      $('texInfo').textContent = result.textured
+        ? (texture === 'auto' ? 'Grainy support detected (texture score ' + fmt(result.textureScore, 2) + '), so ' : '') + 'particles are found by contrast against the support around them. Raise the strength to drop faint spots, lower it to catch fainter particles.'
+        : (texture === 'auto' && result.textureScore != null ? 'Support looks clean (texture score ' + fmt(result.textureScore, 2) + ', switches on above ' + A.TEXTURE_CUTOFF + '), so one threshold is used.' : 'One threshold is used for the whole image.');
+    }
     if (result.threshold != null) {
       if ($('autoThr').checked) { $('thr').value = result.autoThreshold; }
       $('thrVal').textContent = result.threshold;
@@ -363,8 +375,9 @@
       Math.round(src.width / scaleFactor) + '×' + Math.round(src.height / scaleFactor) + ' px',
       (isFinite(s) ? (s * scaleFactor).toFixed(3) + ' nm/px' : 'no scale'),
       ...(method === 'ai' ? ['AI model: ' + (choice ? choice.pick : '') + (aiModel === 'auto' ? ' (auto)' : '') + ' (' + fmt(modelMs / 1000, 1) + ' s)'] : [
+      ...(result.textured ? ['textured support (score ' + fmt(result.textureScore, 2) + ', strength ' + fmt(+$('texSens').value || 3, 2) + ' × grain)'] : [
       ($('flatten').checked ? 'flattened (' + Math.round((+$('bgCell').value || A.autoBgCell(src.width, result.hEff) / scaleFactor)) + ' px cells)' : 'no flattening'),
-      'threshold ' + result.threshold + ($('autoThr').checked ? ' (Otsu)' : ' (manual)')]),
+      'threshold ' + result.threshold + ($('autoThr').checked ? ' (Otsu)' : ' (manual)')])]),
       result.comps.length + ' regions' + (result.splitCount ? ' (' + result.splitCount + ' from splits)' : ''),
       (scaleFactor > 1 ? 'upsampled ×' + scaleFactor.toFixed(2) : scaleFactor < 1 ? 'downsampled ×' + scaleFactor.toFixed(2) : 'native'),
       fmt(result.ms, 0) + ' ms',
@@ -448,9 +461,14 @@
     $('polarity').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String((b.dataset.v === 'bright') === isBright)));
   }
   $('polarity').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setPolarity(b.dataset.v === 'bright'); $('polAuto').textContent = ''; run(); });
+  function setTexture(m) {
+    texture = m;
+    $('texture').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === m)));
+  }
+  $('texture').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setTexture(b.dataset.v); run(); });
   $('autoThr').addEventListener('change', () => { $('thr').disabled = $('autoThr').checked; run(); });
   $('thr').addEventListener('input', () => { $('thrVal').textContent = $('thr').value; schedule(); });
-  ['barNm', 'barPx', 'minArea', 'elong', 'solid', 'crop', 'splitStrength', 'bgCell'].forEach(id => $(id).addEventListener('input', schedule));
+  ['barNm', 'barPx', 'minArea', 'elong', 'solid', 'crop', 'splitStrength', 'bgCell', 'texSens'].forEach(id => $(id).addEventListener('input', schedule));
   $('showOverlay').addEventListener('change', draw);
   $('flatten').addEventListener('change', () => { $('bgCell').disabled = !$('flatten').checked; run(); });
   $('split').addEventListener('change', () => { $('splitStrength').disabled = !$('split').checked; run(); });

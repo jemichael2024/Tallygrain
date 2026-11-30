@@ -1,5 +1,33 @@
 # Accuracy against images with a known answer (2026-11-19)
 
+## Update 2026-11-30: textured-support mode (threshold method)
+
+**Why:** the first outside tester sent a bright-field TEM image of Pt particles (about 1 to 3 nm) on amorphous carbon. Threshold mode outlined the carbon grain itself: 6,502 regions, 877 "clusters", D50 0.8 nm. The carbon's grain is as dark as the particles pixel by pixel, so no single threshold can separate them.
+
+**What changed** (`texturedMask` in `js/analysis.js`): threshold mode now measures how grainy the image is (`textureScore`). Above 0.2 it switches to a local-contrast method:
+1. Smooth enough to wash out the grain (Gaussian, σ ≈ 2 px).
+2. Find the support (skip vacuum and blank film, which have no fine texture).
+3. Estimate the support's local brightness from support pixels only, then again with likely particles left out.
+4. Measure the grain's own spread of "darker than local support" (median absolute deviation).
+5. Keep spots that reach 3 × that spread somewhere and grow them down to 1.5 ×; trim each to its half-maximum contour; smooth the outline.
+6. Split touching particles only where the brightness really dips between two centres (not at every bump of the distance transform), so one particle is no longer cut in two.
+
+There is a new **Textured support: Auto / On / Off** switch and a **Detection strength** setting (default 3 × grain).
+
+| Test | Before | After |
+|---|---|---|
+| Tester's Pt/C image (20 nm bar = 176 px) | 6,502 regions, 1,206 measured, D50 0.8 nm, 877 clusters | **138 regions, 65 measured, D50 1.7 nm, 58 clusters** |
+| Commercial Au TEM, all 20 images | median D50 19.3 / 49.4 nm (20 / 50 nm sets) | **unchanged** (no image switches mode; highest texture score 0.15) |
+| App samples (SiO₂, JEOL HAADF, Ru, Au SEM, cathode) | | **unchanged** (none switches mode) |
+| ArdaGen catalysts, all 33 images, F1 | 0.011 | 0.026 (7 images switch mode) |
+| EMPS, 99 images, F1 | 0.055 | 0.094 (21 images switch mode) |
+
+**Caveats:**
+- The 0.2 cut-off and the defaults (σ 2 px, 3 × / 1.5 ×) were chosen on the tester's image and these same test sets. Treat them as tuned, not validated.
+- It assumes particles are a few times larger than the grain (roughly 8 to 40 px across). High-resolution images where particles are 50+ px and the carbon shows lattice fringes (ArdaGen `Pt_carbon*`, `PtC2`) still fail: F1 stays below 0.05.
+- Recall on the tester's image is limited: faint particles on thick carbon are missed, and irregular faint spots are marked as clusters (excluded). The measured particles look right by eye; there is no hand-labelled answer for this image.
+- AI mode is not changed. On the tester's image it outlines too generously (D50 3.0 nm, 83 clusters).
+
 ## Update 2026-11-20: automatic scale-bar reading
 
 When you open an image, Tallygrain looks for a scale bar:
