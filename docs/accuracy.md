@@ -11,21 +11,23 @@
 4. Measure the grain's own spread of "darker than local support" (median absolute deviation).
 5. Keep spots that reach 3 × that spread somewhere and grow them down to 1.5 ×; trim each to its half-maximum contour; smooth the outline.
 6. Split touching particles only where the brightness really dips between two centres (not at every bump of the distance transform), so one particle is no longer cut in two.
+7. Grow each particle back out to where it fades into the support: up to 3 px plus half its radius, into pixels still darker than the support by at least 20% of that particle's peak contrast (and at least 1 × grain). Without this step the half-maximum outline sat inside the edge a person would draw, and sizes came out about 25% small.
 
 There is a new **Textured support: Auto / On / Off** switch and a **Detection strength** setting (default 3 × grain).
 
 | Test | Before | After |
 |---|---|---|
-| Tester's Pt/C image (20 nm bar = 176 px) | 6,502 regions, 1,206 measured, D50 0.8 nm, 877 clusters | **138 regions, 65 measured, D50 1.7 nm, 58 clusters** |
+| Tester's Pt/C image (20 nm bar = 176 px) | 6,502 regions, 1,206 measured, D50 0.8 nm, 877 clusters | **138 regions, 68 measured, D50 2.4 nm (equivalent circle), 57 clusters**; longest dimension (max Feret) D50 3.0 nm, D90 3.8 nm |
 | Commercial Au TEM, all 20 images | median D50 19.3 / 49.4 nm (20 / 50 nm sets) | **unchanged** (no image switches mode; highest texture score 0.15) |
 | App samples (SiO₂, JEOL HAADF, Ru, Au SEM, cathode) | | **unchanged** (none switches mode) |
-| ArdaGen catalysts, all 33 images, F1 | 0.011 | 0.026 (7 images switch mode) |
-| EMPS, 99 images, F1 | 0.055 | 0.094 (21 images switch mode) |
+| ArdaGen catalysts, all 33 images, F1 | 0.011 | 0.031 (7 images switch mode); median size error of matches −10% → −9% |
+| EMPS, 99 images, F1 | 0.055 | 0.104 (21 images switch mode) |
 
 **Caveats:**
 - The 0.2 cut-off and the defaults (σ 2 px, 3 × / 1.5 ×) were chosen on the tester's image and these same test sets. Treat them as tuned, not validated.
 - It assumes particles are a few times larger than the grain (roughly 8 to 40 px across). High-resolution images where particles are 50+ px and the carbon shows lattice fringes (ArdaGen `Pt_carbon*`, `PtC2`) still fail: F1 stays below 0.05.
 - Recall on the tester's image is limited: faint particles on thick carbon are missed, and irregular faint spots are marked as clusters (excluded). The measured particles look right by eye; there is no hand-labelled answer for this image.
+- Check by hand (ImageJ line tool, same calibration): two isolated particles measured 2.43 and 4.24 nm along their longest axis. That matches the max-Feret numbers above (D50 3.0, D90 3.8 nm). Tallygrain reports the equivalent-circle diameter, which is smaller than the longest axis for any non-round particle. Two particles is not a validation.
 - AI mode is not changed. On the tester's image it outlines too generously (D50 3.0 nm, 83 clusters).
 
 ## Update 2026-11-20: automatic scale-bar reading

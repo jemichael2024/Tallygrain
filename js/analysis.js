@@ -363,6 +363,34 @@
     return { labels: out, n: id };
   }
 
+  /* Textured mode: the detection outline (half-maximum of the smoothed contrast) sits inside the edge a
+     person would draw, which is where the particle fades into the support. Grow each region outward, one
+     pixel ring at a time, into pixels still darker than the support by at least `frac` of that region's
+     peak contrast (and by at least 1 x grain), never into another region, and by at most `maxGrow` rings
+     plus half the region's own radius. Done after splitting, so neighbours keep their own pixels. */
+  function growToEdge(labels, nLab, resid, noise, w, hEff, frac, maxGrow, floorK) {
+    const n = w * hEff, peak = new Float32Array(nLab + 1), area = new Int32Array(nLab + 1);
+    for (let i = 0; i < n; i++) { const l = labels[i]; if (l) { area[l]++; if (resid[i] > peak[l]) peak[l] = resid[i]; } }
+    const limit = new Float32Array(nLab + 1), rings = new Int32Array(nLab + 1);
+    for (let l = 1; l <= nLab; l++) { limit[l] = Math.max(floorK * noise, frac * peak[l]); rings[l] = Math.round(maxGrow + 0.5 * Math.sqrt(area[l] / Math.PI)); }
+    let front = [];
+    for (let i = 0; i < n; i++) if (labels[i]) front.push(i);
+    for (let ring = 1; front.length; ring++) {
+      const next = [];
+      for (const p of front) {
+        const L = labels[p]; if (ring > rings[L]) continue;
+        const x = p % w, y = (p - x) / w;
+        for (let k = 0; k < 4; k++) {
+          const xx = x + (k === 0 ? 1 : k === 1 ? -1 : 0), yy = y + (k === 2 ? 1 : k === 3 ? -1 : 0);
+          if (xx < 0 || yy < 0 || xx >= w || yy >= hEff) continue;
+          const q = yy * w + xx;
+          if (!labels[q] && resid[q] >= limit[L]) { labels[q] = L; next.push(q); }
+        }
+      }
+      front = next;
+    }
+  }
+
   function measure(labels, nLab, w, hEff) {
     const A = new Float64Array(nLab + 1), SX = new Float64Array(nLab + 1), SY = new Float64Array(nLab + 1);
     const SXX = new Float64Array(nLab + 1), SYY = new Float64Array(nLab + 1), SXY = new Float64Array(nLab + 1);
@@ -449,7 +477,7 @@
    *  nmPerPx, bright (bool), minArea (px), elongMax, solidityMin, cropPct (bottom strip ignored),
    *  threshold (0-255, or null for Otsu), flatten (bool), bgCell (px, background cell size; auto if 0),
    *  prob ({fg, core} Float32Arrays from the segmentation model; replaces thresholding), split (bool), splitStrength (~0.5-1.5, higher splits less),
-   *  texture ('auto' | 'on' | 'off': textured-support mode, auto switches on above TEXTURE_CUTOFF), textureOpt ({ kHi, kLo, smooth, edgeSmooth, bgSigma }),
+   *  texture ('auto' | 'on' | 'off': textured-support mode, auto switches on above TEXTURE_CUTOFF), textureOpt ({ kHi, kLo, smooth, edgeSmooth, bgSigma, edgeFrac, maxGrow, growFloor }),
    *  excluded: [{x,y}] points the user clicked to exclude.
    */
   function analyze(rgba, w, h, o) {
@@ -460,7 +488,7 @@
     const nEff = w * hEff;
     const bright = o.bright !== false;
     const mask = new Uint8Array(n);
-    let fg = 0, autoThr = null, thr = null, tex = null, textured = false, noise = null, texSeeds = null;
+    let fg = 0, autoThr = null, thr = null, tex = null, textured = false, noise = null, texSeeds = null, texResid = null;
     if (o.prob) {
       // AI mode: the segmentation model's particle probability replaces blur + flatten + threshold.
       for (let i = 0; i < nEff; i++) mask[i] = o.prob.fg[i] > 0.5 ? 1 : 0;
@@ -473,7 +501,7 @@
       textured = mode === 'on' || (mode === 'auto' && tex.score > TEXTURE_CUTOFF);
       if (textured) {
         const tm = texturedMask(gray, w, hEff, bright, tex, o.textureOpt || {});
-        mask.set(tm.mask); noise = tm.noise; texSeeds = tm.seeds;
+        mask.set(tm.mask); noise = tm.noise; texSeeds = tm.seeds; texResid = tm.resid;
         for (let i = 0; i < nEff; i++) fg += mask[i];
       } else {
         let bl = blur3(gray, w, h);
@@ -492,6 +520,11 @@
     if (o.split) {
       const ws = watershedSplit(mask, cc.labels, cc.n, w, h, hEff, o.splitStrength || 1, (o.prob && o.prob.core) || texSeeds);
       labels = ws.labels; nLab = ws.n; splitCount = ws.n - cc.n;
+    }
+    // 2b) Textured mode: grow the outlines out to where each particle fades into the support.
+    if (textured) {
+      if (labels === cc.labels) labels = Int32Array.from(labels);
+      growToEdge(labels, nLab, texResid, noise, w, hEff, (o.textureOpt && o.textureOpt.edgeFrac) || 0.2, (o.textureOpt && o.textureOpt.maxGrow) || 3, (o.textureOpt && o.textureOpt.growFloor) || 1);
     }
     // 3) Measure each region: area, centroid, bounding box, edge contact, ellipse aspect ratio.
     const comps = measure(labels, nLab, w, hEff);
