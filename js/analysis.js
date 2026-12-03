@@ -79,6 +79,154 @@
     return out;
   }
 
+  // Fast blur: three passes of a running-sum box filter approximate a Gaussian of the given sigma (px).
+  // Cost does not grow with sigma, so large background scales stay cheap. Edges are clamped.
+  function boxBlurGauss(src, w, h, sigma) {
+    const r = Math.max(0, Math.round((Math.sqrt(4 * sigma * sigma + 1) - 1) / 2));  // 3 boxes of width 2r+1 ~ variance sigma^2
+    let a = Float32Array.from(src);
+    if (!r) return a;
+    const b = new Float32Array(w * h), norm = 1 / (2 * r + 1);
+    for (let pass = 0; pass < 3; pass++) {
+      for (let y = 0; y < h; y++) {          // horizontal
+        const o = y * w; let s = 0;
+        for (let i = -r; i <= r; i++) s += a[o + Math.min(w - 1, Math.max(0, i))];
+        for (let x = 0; x < w; x++) {
+          b[o + x] = s * norm;
+          s += a[o + Math.min(w - 1, x + r + 1)] - a[o + Math.max(0, x - r)];
+        }
+      }
+      for (let x = 0; x < w; x++) {          // vertical
+        let s = 0;
+        for (let i = -r; i <= r; i++) s += b[Math.min(h - 1, Math.max(0, i)) * w + x];
+        for (let y = 0; y < h; y++) {
+          a[y * w + x] = s * norm;
+          s += b[Math.min(h - 1, y + r + 1) * w + x] - b[Math.max(0, y - r) * w + x];
+        }
+      }
+    }
+    return a;
+  }
+
+  /* How grainy is the image? Fine-scale texture (residual after a 2 px blur, averaged over 8 px) at the
+     75th percentile, divided by the contrast between the two Otsu classes of the lightly blurred image.
+     Clean films (bright-field gold, most HAADF) score below ~0.15; amorphous carbon and other textured
+     supports in bright field score above ~0.2. */
+  function textureScore(gray, w, hEff) {
+    const n = w * hEff, g = gray.subarray(0, n);
+    const g2 = boxBlurGauss(g, w, hEff, 2), f = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const d = g[i] - g2[i]; f[i] = d * d; }
+    const E = boxBlurGauss(f, w, hEff, 8);
+    const step = Math.max(1, Math.floor(n / 200000)), e = [];
+    for (let i = 0; i < n; i += step) e.push(Math.sqrt(Math.max(0, E[i])));
+    e.sort((a, b) => a - b);
+    const thr = otsu(g2, n);
+    let s0 = 0, n0 = 0, s1 = 0, n1 = 0;
+    for (let i = 0; i < n; i++) { if (g2[i] > thr) { s1 += g2[i]; n1++; } else { s0 += g2[i]; n0++; } }
+    const contrast = (n1 && n0) ? s1 / n1 - s0 / n0 : 0;
+    const p75 = e[Math.floor(0.75 * (e.length - 1))] || 0;
+    return { score: contrast > 1 ? p75 / contrast : 0, energy: E, p75 };
+  }
+  const TEXTURE_CUTOFF = 0.2;
+
+  function median(arr) { const a = Array.from(arr).sort((x, y) => x - y); return a.length ? a[a.length >> 1] : 0; }
+
+  /* Mask for particles on a textured support (e.g. Pt on amorphous carbon, bright field).
+     A global threshold fails there: the carbon's grain is as dark as the particles pixel-for-pixel, and
+     thick carbon or the vacuum edge shifts the brightness. Instead we ask, for every spot, "is this
+     clearly darker (or brighter) than the support right around it, by more than the grain itself?":
+       1. Smooth the image enough to wash out the grain but not the particles (Gaussian, sigma ~2 px).
+       2. Find the support: skip vacuum / empty areas, which have almost no fine texture.
+       3. Estimate the local support level from support pixels only (a wide, masked blur), so the vacuum
+          edge and thick regions do not bias it. Repeat once with likely particles left out.
+       4. Residual = how much darker than the local support each pixel is. Measure the grain's own
+          spread of that residual (robust, from the median absolute deviation).
+       5. Keep regions that reach a strong residual somewhere (seed: k_hi x grain) and grow them while
+          they stay above a weak level (k_lo x grain). This is hysteresis thresholding.
+       6. Trim each region to its half-maximum contour, the usual edge definition for a blurred blob,
+          so the size does not depend on k_lo.
+     Returns { mask, resid, noise, seeds }. */
+  function texturedMask(gray, w, hEff, bright, tex, opt) {
+    const n = w * hEff;
+    const sig = opt.smooth || 2, kHi = opt.kHi || 3, kLo = opt.kLo || 1.5;
+    const p = new Float32Array(n);
+    for (let i = 0; i < n; i++) p[i] = bright ? gray[i] : 255 - gray[i];   // particles positive
+    const S = boxBlurGauss(p, w, hEff, sig);
+    // Support = pixels with real fine texture nearby. Vacuum and blank film are smooth.
+    const sup = new Uint8Array(n), eRef = tex.p75;
+    for (let i = 0; i < n; i++) sup[i] = Math.sqrt(Math.max(0, tex.energy[i])) > 0.35 * eRef ? 1 : 0;
+    const sigB = opt.bgSigma || Math.max(12, Math.min(w, hEff) / 30);
+    const bgFrom = keep => {
+      const num = new Float32Array(n), den = new Float32Array(n);
+      for (let i = 0; i < n; i++) if (keep[i]) { num[i] = S[i]; den[i] = 1; }
+      const bn = boxBlurGauss(num, w, hEff, sigB), bd = boxBlurGauss(den, w, hEff, sigB);
+      const B = new Float32Array(n);
+      for (let i = 0; i < n; i++) B[i] = bd[i] > 0.02 ? bn[i] / bd[i] : S[i];
+      return B;
+    };
+    let B = bgFrom(sup), r = new Float32Array(n);
+    const noiseOf = () => {
+      const v = []; const step = Math.max(1, Math.floor(n / 200000));
+      for (let i = 0; i < n; i += step) if (sup[i]) v.push(r[i]);
+      const m = median(v);
+      return 1.4826 * median(v.map(x => Math.abs(x - m))) + 1e-3;
+    };
+    for (let i = 0; i < n; i++) r[i] = S[i] - B[i];
+    let noise = noiseOf();
+    // Second pass: leave out likely particles (and a margin) when estimating the support level.
+    const cand = new Uint8Array(n);
+    for (let i = 0; i < n; i++) cand[i] = r[i] > 2 * noise ? 1 : 0;
+    const candW = boxBlurGauss(cand, w, hEff, 2);
+    const keep = new Uint8Array(n);
+    for (let i = 0; i < n; i++) keep[i] = sup[i] && candW[i] < 0.05 ? 1 : 0;
+    B = bgFrom(keep);
+    for (let i = 0; i < n; i++) r[i] = S[i] - B[i];
+    noise = noiseOf();
+    // Hysteresis, restricted to pixels on or next to the support.
+    const supNear = boxBlurGauss(sup, w, hEff, 3);
+    const weak = new Uint8Array(n);
+    for (let i = 0; i < n; i++) weak[i] = r[i] > kLo * noise && supNear[i] > 0.2 ? 1 : 0;
+    const cc = labelComponents(weak, w, hEff);
+    const peak = new Float32Array(cc.n + 1);
+    for (let i = 0; i < n; i++) { const l = cc.labels[i]; if (l && r[i] > peak[l]) peak[l] = r[i]; }
+    const mask = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const l = cc.labels[i];
+      if (l && peak[l] >= kHi * noise && r[i] >= Math.max(kLo * noise, 0.5 * peak[l])) mask[i] = 1;
+    }
+    // Smooth the outlines: the grain makes the half-maximum contour ragged, which would wrongly mark
+    // round particles as "clusters" by their solidity. Blur the mask a little and cut it at 50%.
+    const mb = boxBlurGauss(mask, w, hEff, opt.edgeSmooth || 2.5);
+    for (let i = 0; i < n; i++) mask[i] = mb[i] >= 0.5 ? 1 : 0;
+    // Particle centres for the watershed: local maxima of the residual. Two maxima in one region stay
+    // separate only if the residual dips clearly between them (by max(2 x grain, 30% of the weaker peak));
+    // otherwise they are bumps of the grain on one particle. This stops one particle being cut in two.
+    const seeds = new Float32Array(n), maxima = [];
+    for (let y = 1; y < hEff - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x; if (!mask[i]) continue;
+      const v = r[i]; let isMax = true;
+      for (let dy = -2; dy <= 2 && isMax; dy++) { const yy = y + dy; if (yy < 0 || yy >= hEff) continue;
+        for (let dx = -2; dx <= 2; dx++) { const xx = x + dx; if (xx < 0 || xx >= w || (!dx && !dy)) continue;
+          const q = yy * w + xx; if (r[q] > v || (r[q] === v && q < i)) { isMax = false; break; } } }
+      if (isMax) maxima.push(i);
+    }
+    maxima.sort((a, b) => r[b] - r[a]);
+    const acc = [];
+    for (const qi of maxima) {
+      const qx = qi % w, qy = (qi - qx) / w, lq = cc.labels[qi];
+      let ok = true;
+      for (const pi of acc) {
+        if (cc.labels[pi] !== lq) continue;
+        const px = pi % w, py = (pi - px) / w, L = Math.ceil(Math.hypot(qx - px, qy - py));
+        let lo = Infinity;
+        for (let t = 1; t < L; t++) { const xx = Math.round(px + (qx - px) * t / L), yy = Math.round(py + (qy - py) * t / L); lo = Math.min(lo, r[yy * w + xx]); }
+        const h = Math.max(2 * noise, 0.3 * r[qi]);
+        if (!(lo < r[qi] - h)) { ok = false; break; }
+      }
+      if (ok) { acc.push(qi); seeds[qi] = 1; }
+    }
+    return { mask, resid: r, noise, seeds };
+  }
+
   // Otsu's method: threshold that maximises between-class variance.
   function otsu(img, count) {
     const hist = new Float64Array(256);
@@ -215,6 +363,34 @@
     return { labels: out, n: id };
   }
 
+  /* Textured mode: the detection outline (half-maximum of the smoothed contrast) sits inside the edge a
+     person would draw, which is where the particle fades into the support. Grow each region outward, one
+     pixel ring at a time, into pixels still darker than the support by at least `frac` of that region's
+     peak contrast (and by at least 1 x grain), never into another region, and by at most `maxGrow` rings
+     plus half the region's own radius. Done after splitting, so neighbours keep their own pixels. */
+  function growToEdge(labels, nLab, resid, noise, w, hEff, frac, maxGrow, floorK) {
+    const n = w * hEff, peak = new Float32Array(nLab + 1), area = new Int32Array(nLab + 1);
+    for (let i = 0; i < n; i++) { const l = labels[i]; if (l) { area[l]++; if (resid[i] > peak[l]) peak[l] = resid[i]; } }
+    const limit = new Float32Array(nLab + 1), rings = new Int32Array(nLab + 1);
+    for (let l = 1; l <= nLab; l++) { limit[l] = Math.max(floorK * noise, frac * peak[l]); rings[l] = Math.round(maxGrow + 0.5 * Math.sqrt(area[l] / Math.PI)); }
+    let front = [];
+    for (let i = 0; i < n; i++) if (labels[i]) front.push(i);
+    for (let ring = 1; front.length; ring++) {
+      const next = [];
+      for (const p of front) {
+        const L = labels[p]; if (ring > rings[L]) continue;
+        const x = p % w, y = (p - x) / w;
+        for (let k = 0; k < 4; k++) {
+          const xx = x + (k === 0 ? 1 : k === 1 ? -1 : 0), yy = y + (k === 2 ? 1 : k === 3 ? -1 : 0);
+          if (xx < 0 || yy < 0 || xx >= w || yy >= hEff) continue;
+          const q = yy * w + xx;
+          if (!labels[q] && resid[q] >= limit[L]) { labels[q] = L; next.push(q); }
+        }
+      }
+      front = next;
+    }
+  }
+
   function measure(labels, nLab, w, hEff) {
     const A = new Float64Array(nLab + 1), SX = new Float64Array(nLab + 1), SY = new Float64Array(nLab + 1);
     const SXX = new Float64Array(nLab + 1), SYY = new Float64Array(nLab + 1), SXY = new Float64Array(nLab + 1);
@@ -301,6 +477,7 @@
    *  nmPerPx, bright (bool), minArea (px), elongMax, solidityMin, cropPct (bottom strip ignored),
    *  threshold (0-255, or null for Otsu), flatten (bool), bgCell (px, background cell size; auto if 0),
    *  prob ({fg, core} Float32Arrays from the segmentation model; replaces thresholding), split (bool), splitStrength (~0.5-1.5, higher splits less),
+   *  texture ('auto' | 'on' | 'off': textured-support mode, auto switches on above TEXTURE_CUTOFF), textureOpt ({ kHi, kLo, smooth, edgeSmooth, bgSigma, edgeFrac, maxGrow, growFloor }),
    *  excluded: [{x,y}] points the user clicked to exclude.
    */
   function analyze(rgba, w, h, o) {
@@ -311,18 +488,28 @@
     const nEff = w * hEff;
     const bright = o.bright !== false;
     const mask = new Uint8Array(n);
-    let fg = 0, autoThr = null, thr = null;
+    let fg = 0, autoThr = null, thr = null, tex = null, textured = false, noise = null, texSeeds = null, texResid = null;
     if (o.prob) {
       // AI mode: the segmentation model's particle probability replaces blur + flatten + threshold.
       for (let i = 0; i < nEff; i++) mask[i] = o.prob.fg[i] > 0.5 ? 1 : 0;
       if (o.cleanup !== false) cleanMask(mask, o.prob.core, w, hEff);
       for (let i = 0; i < nEff; i++) fg += mask[i];
     } else {
-      let bl = blur3(toGray(rgba, n), w, h);
-      if (o.flatten) bl = flattenBackground(bl, w, h, hEff, o.bgCell || autoBgCell(w, hEff), bright);
-      autoThr = otsu(bl, nEff);
-      thr = (o.threshold == null) ? autoThr : o.threshold;
-      for (let i = 0; i < nEff; i++) { mask[i] = bright ? (bl[i] > thr) : (bl[i] < thr); fg += mask[i]; }
+      const gray = toGray(rgba, n);
+      const mode = o.texture || 'auto';
+      if (mode !== 'off') tex = textureScore(gray, w, hEff);
+      textured = mode === 'on' || (mode === 'auto' && tex.score > TEXTURE_CUTOFF);
+      if (textured) {
+        const tm = texturedMask(gray, w, hEff, bright, tex, o.textureOpt || {});
+        mask.set(tm.mask); noise = tm.noise; texSeeds = tm.seeds; texResid = tm.resid;
+        for (let i = 0; i < nEff; i++) fg += mask[i];
+      } else {
+        let bl = blur3(gray, w, h);
+        if (o.flatten) bl = flattenBackground(bl, w, h, hEff, o.bgCell || autoBgCell(w, hEff), bright);
+        autoThr = otsu(bl, nEff);
+        thr = (o.threshold == null) ? autoThr : o.threshold;
+        for (let i = 0; i < nEff; i++) { mask[i] = bright ? (bl[i] > thr) : (bl[i] < thr); fg += mask[i]; }
+      }
     }
 
     // 1) Connected components of the mask, 8-connectivity.
@@ -331,8 +518,13 @@
     // 2) Optionally split touching particles with a distance-transform watershed.
     let splitCount = 0;
     if (o.split) {
-      const ws = watershedSplit(mask, cc.labels, cc.n, w, h, hEff, o.splitStrength || 1, o.prob && o.prob.core);
+      const ws = watershedSplit(mask, cc.labels, cc.n, w, h, hEff, o.splitStrength || 1, (o.prob && o.prob.core) || texSeeds);
       labels = ws.labels; nLab = ws.n; splitCount = ws.n - cc.n;
+    }
+    // 2b) Textured mode: grow the outlines out to where each particle fades into the support.
+    if (textured) {
+      if (labels === cc.labels) labels = Int32Array.from(labels);
+      growToEdge(labels, nLab, texResid, noise, w, hEff, (o.textureOpt && o.textureOpt.edgeFrac) || 0.2, (o.textureOpt && o.textureOpt.maxGrow) || 3, (o.textureOpt && o.textureOpt.growFloor) || 1);
     }
     // 3) Measure each region: area, centroid, bounding box, edge contact, ellipse aspect ratio.
     const comps = measure(labels, nLab, w, hEff);
@@ -367,7 +559,8 @@
     }
 
     const t1 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    return { labels, comps, threshold: thr, autoThreshold: autoThr, hEff, splitCount, foreground: fg / nEff, ms: t1 - t0 };
+    return { labels, comps, threshold: thr, autoThreshold: autoThr, hEff, splitCount, foreground: fg / nEff, ms: t1 - t0,
+      textured, textureScore: tex ? tex.score : null, noise };
   }
 
   // Convex hull area (Andrew's monotone chain + shoelace).
@@ -448,7 +641,7 @@
     return { bright, confident, by: byShape ? 'shape' : 'skew', giantBright: gB.share, giantDark: gD.share, skew };
   }
 
-  const api = { analyze, summarize, percentile, otsu, autoBgCell, chooseModel, detectPolarity };
+  const api = { analyze, summarize, percentile, otsu, autoBgCell, chooseModel, detectPolarity, textureScore, TEXTURE_CUTOFF };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TallygrainAnalysis = api;
 })(typeof window !== 'undefined' ? window : this);

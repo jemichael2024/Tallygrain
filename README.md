@@ -47,7 +47,7 @@ On the synthetic pattern it measures within about 2% of the true mean. Results o
 ## Known limits
 
 - Touching particles are split by watershed, but bright overlapping multilayers and densely packed grains (e.g. sintered cathodes) still fail.
-- Background flattening handles slow brightness gradients, but particles on a textured support (e.g. catalysts) still need a trained model.
+- Background flattening handles slow brightness gradients. For particles on a grainy support such as amorphous carbon, threshold mode switches to a local-contrast method automatically (Textured support: Auto). It works when particles are a few times larger than the grain; high-resolution images with lattice fringes still fail.
 - Equivalent circular diameter suits near-spherical particles only. Rods and plates need length and width.
 - Tested on four open-licence micrographs; touching particles are the dominant failure ([details](docs/test-results.md)).
 
