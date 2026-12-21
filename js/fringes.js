@@ -12,7 +12,8 @@
   const MIN_BLOCKS = 6;             // a patch must be seen in at least this many overlapping windows
   const MIN_SNR = 10;               // and its typical (median) peak must be this strong
   const MAX_SCATTER = 0.6;          // and the spot must stay put: r.m.s. movement in frequency bins (see findPatches)
-  const SCORE_CUTOFF = 0.03;        // share of windows in crystal patches above which Auto switches on
+  // Auto switches on when at least two patches are beyond doubt: this many windows, with this median strength.
+  const SURE_BLOCKS = 8, SURE_SNR = 20, SURE_PATCHES = 2;
 
   const HANN = new Float64Array(N);
   for (let i = 0; i < N; i++) HANN[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * (i + 0.5) / N);
@@ -81,7 +82,7 @@
     // Quick look at every fourth window: most images have no sharp spots at all, so stop there.
     if (!quick) {
       const q = findPatches(g, w, h, true);
-      if (q < 0.01) return { patches: [], score: 0, floor: null, nx, ny };
+      if (q < 0.003) return { patches: [], score: 0, floor: null, nx, ny };
     }
     const step = quick ? 2 : 1; let spotted = 0, seen = 0;
     const P = new Float64Array(N * N), P3 = new Float64Array(N * N), ringBuf = new Float64Array(RING.length);
@@ -131,8 +132,8 @@
     peaks.forEach((p, i) => { const r = find(i); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(p); });
     const patches = [], used = new Set();
     for (const L of groups.values()) {
-      const blocks = new Set(L.map(p => p.b));
-      if (blocks.size < MIN_BLOCKS || quantile(L.map(p => p.snr), 0.5) < MIN_SNR) continue;
+      const blocks = new Set(L.map(p => p.b)), snr = quantile(L.map(p => p.snr), 0.5);
+      if (blocks.size < MIN_BLOCKS || snr < MIN_SNR) continue;
       // Average the position with a common sign (a spot and its mirror image are the same pattern).
       const ref = L.reduce((a, p) => p.pow > a.pow ? p : a); let sw = 0, fx = 0, fy = 0, sc = 0;
       const sign = p => p.fx * ref.fx + p.fy * ref.fy < 0 ? -1 : 1;
@@ -140,7 +141,7 @@
       fx /= sw; fy /= sw;
       for (const p of L) sc += (sign(p) * p.fx - fx) ** 2 + (sign(p) * p.fy - fy) ** 2;
       if (Math.sqrt(sc / L.length) > MAX_SCATTER || jpeg(fx, fy) || jpeg(fy, fx)) continue;
-      patches.push({ fx: fx / N, fy: fy / N, blocks, peaks: L });
+      patches.push({ fx: fx / N, fy: fy / N, blocks, peaks: L, sure: blocks.size >= SURE_BLOCKS && snr >= SURE_SNR });
       for (const b of blocks) used.add(b);
     }
     // Ordinary (no-fringe) power at each distance from the centre, from the quieter windows.
@@ -247,7 +248,9 @@
     return { labels, n: id, spacings };
   }
 
-  const api = { findPatches, patchesDarker, fringeLabels, SCORE_CUTOFF };
+  const enough = found => found.patches.filter(p => p.sure).length >= SURE_PATCHES;
+
+  const api = { findPatches, enough, patchesDarker, fringeLabels };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TallygrainFringes = api;
 })(typeof window !== 'undefined' ? window : this);

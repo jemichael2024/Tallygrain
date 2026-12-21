@@ -5,7 +5,7 @@
 **Why:** in high-resolution TEM a crystalline particle is a patch of stripes (its atomic planes), not one dark blob. A brightness threshold cuts each particle into its stripes, so sizes came out as a stripe width instead of a particle width.
 
 **What changed** (`js/fringes.js`, and `fringeSegment` in `js/analysis.js`):
-1. **Is it HRTEM?** Look through overlapping 64 px windows. Evenly spaced planes give one sharp spot in a window's Fourier transform, and the spot stays put from window to window. In graphitic carbon, porous silica and speckle it wanders, so those are ignored. Auto switches on when at least 3% of windows show such crystals and the crystals are darker than what surrounds them.
+1. **Is it HRTEM?** Look through overlapping 64 px windows. Evenly spaced planes give one sharp spot in a window's Fourier transform, and the spot stays put from window to window. In graphitic carbon, porous silica and speckle it wanders, so those are ignored. Auto switches on when at least two such crystals are beyond doubt and they are darker than what surrounds them.
 2. **Blur by the right amount:** about 1.6 × the measured stripe spacing (5 to 10 px), which erases the stripes but keeps the particle. Then find spots darker than the support, as in textured-support mode.
 3. **Use the stripes as a second opinion:** dark spots inside one crystal are joined, and a crystal that is no darker than the carbon is added as a particle.
 
@@ -13,19 +13,22 @@ There is a new **Lattice fringes: Auto / On / Off** switch. Detection strength w
 
 | Test | Before | After |
 |---|---|---|
-| Real HRTEM, Pt on carbon (ArdaGen `Pt_carbon2`, 178 hand-drawn boxes) | 459 measured, 5 correct, mean 15 px | **86 measured, 79 correct (92%)**, mean 80 px (boxes: 84 px); finds 44% of the labelled particles |
-| Simulated Au HRTEM, 48 images used while building (seeds 1 and 2) | F1 0.00 | **F1 0.90**, typical diameter error about 3% |
-| Simulated Au HRTEM, 24 new images (seed 3, scored only after the method was fixed) | F1 0.00 | **F1 0.88**, typical diameter error 3.4%; per-image D50 typically within 4.6%, worst 37% |
+| Real Au HRTEM, 6 held-back images (67 single particles) | 3 correct out of 1,055 measured | Auto recognises 5 of the 6 images. On those 5: **56 of 58 measured are correct**, out of 62 real ones. On the sixth Auto stays off and the result is wrong. With the switch set to On, all six work: 61 of 64 correct |
+| Real CdSe HRTEM, 5 held-back images (139 single particles) | 0 correct | **Still poor:** 19 of 41 measured are correct, 14% of particles found, sizes about 16% small |
+| Real HRTEM, Pt on carbon (ArdaGen `Pt_carbon2`, 178 hand-drawn boxes) | 459 measured, 5 correct, mean 15 px | 81 measured, **74 correct (91%)**, mean 82 px (boxes: 84 px); finds 42% of the labelled particles |
+| Simulated Au HRTEM, 24 images (seed 3) | F1 0.00 | F1 0.90, typical diameter error 3.4% |
 | Commercial Au TEM, all 20 images | | **unchanged** |
 | App samples, all 5 | | **unchanged** |
-| ArdaGen catalysts, all 33 images, F1 | 0.031 | 0.035 (only `Pt_carbon2` changes) |
-| EMPS test split, 99 images, F1 | 0.104 | 0.106 |
+| ArdaGen catalysts, all 33 images, F1 | 0.031 | 0.034 (only `Pt_carbon2` changes) |
+| EMPS test split, 99 images, F1 | 0.104 | 0.105 |
+
+The real Au and CdSe images are from the Scott lab's labelled HRTEM set ([Zenodo 8201849](https://zenodo.org/records/8201849), CC0). Odd-numbered images were used to improve the method, even-numbered ones only for the final score. The first version scored much worse on these images than on simulated ones: Auto missed half of the gold images, because it looked at how much of the image was striped rather than at how certain the crystals were.
 
 **Caveats:**
-- **Only one real HRTEM image is scored in Auto, and the method was developed while looking at it**, so 92% is optimistic. Its boxes give a width, not a true outline.
-- The simulated images follow the physics of weak, thin specimens (`bench/prep_hrtem.py`). Real images also have thicker particles, tilt, drift and contamination.
-- A second real image (`PtC2`, 106 boxes) has hardly any visible fringes, so Auto leaves it alone.
-- The worst D50 errors are images with few or faint particles, where a patch of carbon speckle is counted or a particle is missed. Check the outlines.
+- Diameters on real gold come out about 6% smaller than the hand-drawn outlines. Part of that may be people drawing just outside the edge.
+- All the real gold images come from one microscope session. Particles that touch in the masks (50 of 204 blobs) are not scored, because the masks do not say where one ends.
+- CdSe particles are barely darker than the carbon and often hold several crystal pieces. Using stripe strength as a second measure of "particle" was tried: it helped CdSe slightly and broke Pt on graphitic carbon, so it was left out. These images probably need a trained model.
+- `Pt_carbon2` was used while building the method, so its 91% is optimistic. A similar image (`PtC2`) has hardly any visible fringes, and Auto leaves it alone.
 - Bright crystals (dark-field STEM) are left to the other modes, because there the stripes often belong to the support.
 
 ## Update 2026-11-30: textured-support mode (threshold method)

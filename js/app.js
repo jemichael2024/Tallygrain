@@ -438,7 +438,7 @@
       $('fringeInfo').textContent = fr
         ? (fringes === 'auto' ? 'Lattice fringes detected, so ' : '') + 'stripes are blurred away (' + fmt(fr.smooth / scaleFactor, 1) + ' px) and particles are found by contrast, with the stripe patterns used to join and rescue crystals.'
           + (fr.spacing ? ' Typical fringe spacing: ' + (isFinite(s) ? fmt(fr.spacing * s, 3) + ' nm.' : fmt(fr.spacing / scaleFactor, 1) + ' px.') : ' No clear fringes found.')
-        : 'For high-resolution images where the atomic planes show as stripes inside each particle.' + (fringes === 'auto' && !bright && texture === 'auto' ? ' None found here.' : '');
+        : 'For high-resolution images where the atomic planes show as stripes inside each particle.' + (fringes === 'auto' && !bright && texture === 'auto' ? ' None found here; if you can see stripes, choose On.' : '');
       $('texInfo').textContent = fr ? 'Not used: lattice-fringe mode is on.' : result.textured
         ? (texture === 'auto' ? 'Grainy support detected (texture score ' + fmt(result.textureScore, 2) + '), so ' : '') + 'particles are found by contrast against the support around them. Raise the strength to drop faint spots, lower it to catch fainter particles.'
         : (texture === 'auto' && result.textureScore != null ? 'Support looks clean (texture score ' + fmt(result.textureScore, 2) + ', switches on above ' + A.TEXTURE_CUTOFF + '), so one threshold is used.' : 'One threshold is used for the whole image.');

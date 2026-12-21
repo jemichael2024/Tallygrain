@@ -272,8 +272,8 @@
     const minArea = Math.PI * (2 * to.smooth) ** 2, owner = new Int32Array(nD + 1);  // owner: crystal a dark spot lies inside
     for (const [k, v] of ov) { const f = Math.floor(k / (nD + 1)), d = k % (nD + 1); if (v > 0.6 * aD[d]) owner[d] = f; }
     const idD = new Int32Array(nD + 1), idF = new Int32Array(nF + 1), rescued = new Uint8Array(nF + 1);
-    // A dark spot with no stripes to back it up has to stand out a little more (half a grain unit).
-    const peak = new Float32Array(nD + 1), kPlain = (to.kHi || 3) + 0.5;
+    // A dark spot with no stripes to back it up has to stand out more (one grain unit).
+    const peak = new Float32Array(nD + 1), kPlain = (to.kHi || 3) + 1;
     for (let i = 0; i < n; i++) { const d = dark[i]; if (d && tm.resid[i] > peak[d]) peak[d] = tm.resid[i]; }
     let id = 0;
     for (let f = 1; f <= nF; f++) if (cover[f] < 0.5 * aF[f]) { rescued[f] = 1; idF[f] = ++id; }
@@ -308,8 +308,7 @@
     const hEff = Math.max(1, Math.floor(h * (1 - Math.max(0, Math.min(40, cropPct || 0)) / 100))), hit = fringeCache.get(rgba);
     if (hit && hit.hEff === hEff && hit.w === w) return hit;
     const g = gray || toGray(rgba, w * h), found = Fringes.findPatches(g, w, hEff);
-    const enough = found.score >= Fringes.SCORE_CUTOFF;
-    const res = { found, score: found.score, hEff, w, hrtem: enough && Fringes.patchesDarker(boxBlurGauss(g.subarray(0, w * hEff), w, hEff, 8), w, hEff, found) };
+    const res = { found, score: found.score, hEff, w, hrtem: Fringes.enough(found) && Fringes.patchesDarker(boxBlurGauss(g.subarray(0, w * hEff), w, hEff, 8), w, hEff, found) };
     fringeCache.set(rgba, res);
     return res;
   }
