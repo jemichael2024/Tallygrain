@@ -22,6 +22,12 @@
   let scaleFactor = 1;         // working px / original px
   let result = null, summary = null;
   let excluded = [];           // [{x,y}] in working-image px
+  let included = [];           // [{x,y}] clusters the user chose to keep
+  let edits = [];              // hand edits replayed on each run: {t:'add',pts} | {t:'split',a,b} | {t:'merge',a,b}
+  let history = [];            // undo stack of {excluded, included, edits}
+  let tool = 'exclude';        // 'exclude' | 'add' | 'split' | 'merge'
+  let drag = null;             // outline / cut line being drawn: {pts:[[x,y],...]}
+  let mergeFrom = null;        // first click of a merge: {x, y, id}
   let selected = 0;            // component id
   let zoom = 1, fitMode = true;
   let name = '';
@@ -86,7 +92,8 @@
     scaleBox = null; annotBoxes = []; scaleJob++; scaleMsg(''); $('scaleBusy').textContent = '';
     srcData = sctx.getImageData(0, 0, src.width, src.height);
     view.width = src.width; view.height = src.height;
-    excluded = []; selected = 0; name = label; fitMode = true;
+    excluded = []; included = []; edits = []; history = []; drag = null; mergeFrom = null; updateEditUi();
+    selected = 0; name = label; fitMode = true;
     $('filename').textContent = label + '  ·  ' + Math.round(src.width / scaleFactor) + ' × ' + Math.round(src.height / scaleFactor) + ' px';
     applyZoom();
     run();
@@ -287,9 +294,12 @@
       prob: method === 'ai' ? prob : null,
       texture,
       annotBoxes,
+      edits,
+      included,
       textureOpt: { kHi: Math.max(1.5, Math.min(8, +$('texSens').value || 3)) },
       excluded
     });
+    if (mergeFrom && !result.labels[Math.round(mergeFrom.y) * src.width + Math.round(mergeFrom.x)]) mergeFrom = null;
     if (method !== 'ai') {
       // Textured-support mode replaces the global threshold, so hide the controls that do not apply.
       $('globalThr').hidden = result.textured;
@@ -304,12 +314,13 @@
     }
     summary = A.summarize(result.comps, sizeMeasure);
     $('manualCount').textContent = summary.manual;
+    updateEditUi();
     draw(); renderStats(); renderTable(); drawHist();
     status();
   }
 
   /* ---------- Rendering ---------- */
-  const COL = { ok: [242, 183, 56], cluster: [255, 106, 77], edge: [141, 151, 163], manual: [176, 92, 255], sel: [56, 209, 255] };
+  const COL = { added: [61, 220, 132], ok: [242, 183, 56], cluster: [255, 106, 77], edge: [141, 151, 163], manual: [176, 92, 255], sel: [56, 209, 255] };
   function draw() {
     const w = src.width, h = src.height;
     const out = vctx.createImageData(w, h), o = out.data, d = srcData.data;
@@ -320,9 +331,9 @@
         for (let x = 0; x < w; x++) {
           const i = y * w + x, l = L[i]; if (!l) continue;
           const c = comps[l - 1]; if (c.cls === 'small' || c.cls === 'annot') continue;
-          const isSel = l === selected;
+          const isSel = l === selected || (mergeFrom && l === mergeFrom.id);
           const b = x === 0 || L[i - 1] !== l || x === w - 1 || L[i + 1] !== l || y === 0 || L[i - w] !== l || y === hE - 1 || L[i + w] !== l;
-          if (b) { const col = isSel ? COL.sel : COL[c.cls]; o[4 * i] = col[0]; o[4 * i + 1] = col[1]; o[4 * i + 2] = col[2]; }
+          if (b) { const col = isSel ? COL.sel : (c.cls === 'ok' && (c.edited || c.kept)) ? COL.added : COL[c.cls]; o[4 * i] = col[0]; o[4 * i + 1] = col[1]; o[4 * i + 2] = col[2]; }
           else if (isSel) { o[4 * i] = o[4 * i] * .6 + 56 * .4; o[4 * i + 1] = o[4 * i + 1] * .6 + 209 * .4; o[4 * i + 2] = o[4 * i + 2] * .6 + 255 * .4; }
         }
       }
@@ -333,6 +344,13 @@
       const b = scaleBox.bar, m = Math.max(3, b.thick);
       vctx.save(); vctx.strokeStyle = '#38d1ff'; vctx.lineWidth = Math.max(2, w / 400); vctx.setLineDash([6, 4]);
       vctx.strokeRect(b.x0 - m, b.y0 - m, b.len + 2 * m, b.thick + 2 * m); vctx.restore();
+    }
+    if (drag && drag.pts.length > 1) {  // outline or cut line being drawn
+      vctx.save(); vctx.lineWidth = Math.max(1.5, 2 / zoom); vctx.strokeStyle = tool === 'split' ? '#ff6a4d' : '#3ddc84';
+      vctx.beginPath(); vctx.moveTo(drag.pts[0][0], drag.pts[0][1]);
+      for (const p of drag.pts) vctx.lineTo(p[0], p[1]);
+      if (tool === 'add') vctx.closePath();
+      vctx.stroke(); vctx.restore();
     }
   }
 
@@ -434,23 +452,88 @@
   view.addEventListener('mousemove', ev => {
     const { c } = compAt(ev), tip = $('tip');
     if (!c) { tip.hidden = true; return; }
-    tip.textContent = 'd = ' + fmt(c.dNm) + ' nm · Feret ' + fmt(c.feretMaxNm) + ' × ' + fmt(c.feretMinNm) + ' nm · AR ' + fmt(c.ar, 2) + ' · solidity ' + fmt(c.solidity, 2) + ' · ' + NAMES[c.cls];
+    tip.textContent = 'd = ' + fmt(c.dNm) + ' nm · Feret ' + fmt(c.feretMaxNm) + ' × ' + fmt(c.feretMinNm) + ' nm · AR ' + fmt(c.ar, 2) + ' · solidity ' + fmt(c.solidity, 2) + ' · ' + NAMES[c.cls] + (c.edited ? ', ' + { added: 'drawn', split: 'split', merged: 'merged' }[c.edited] + ' by you' : c.kept ? ', kept by you' : '');
     tip.style.left = (ev.clientX + 14) + 'px'; tip.style.top = (ev.clientY + 14) + 'px'; tip.hidden = false;
   });
   view.addEventListener('mouseleave', () => { $('tip').hidden = true; });
-  view.addEventListener('click', ev => {
-    const { x, y, c } = compAt(ev); if (!c || c.cls === 'small' || c.cls === 'annot') return;
-    if (c.cls === 'manual') {
-      const [x0, y0, x1, y1] = c.bbox;
-      excluded = excluded.filter(p => {
-        const xi = Math.round(p.x), yi = Math.round(p.y);
-        return !(xi >= x0 && xi <= x1 && yi >= y0 && yi <= y1 && result.labels[yi * src.width + xi] === c.id);
-      });
-    } else if (c.cls === 'ok') {
-      excluded.push({ x, y });
-    } else return;
-    run();
+  /* ---------- Hand edits ---------- */
+  const TOOL_HINTS = {
+    exclude: 'Exclude: click a measured particle to drop it, click again to bring it back. Click an orange cluster to count it as one particle.',
+    add: 'Draw: drag around a particle the detection missed (or drew badly). Your outline replaces whatever was there.',
+    split: 'Split: drag a line across touching particles to cut them apart. Each side is then measured on its own.',
+    merge: 'Merge: click one piece of an over-split particle, then the other piece. They are measured as one particle.'
+  };
+  function setTool(t) {
+    tool = t; drag = null; mergeFrom = null;
+    $('tool').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === t)));
+    view.className = view.className.replace(/\btool-\w+/g, '').trim() + ' tool-' + t;
+    $('toolHint').textContent = TOOL_HINTS[t];
+    if (result) draw();
+  }
+  function updateEditUi() {
+    const n = k => edits.filter(e => e.t === k).length;
+    $('editCount').textContent = 'Your edits: ' + n('add') + ' drawn, ' + n('split') + ' cuts, ' + n('merge') + ' merges, ' + included.length + ' clusters kept.';
+    $('undoEdit').disabled = !history.length;
+  }
+  function remember() { history.push({ excluded: excluded.slice(), included: included.slice(), edits: edits.slice() }); if (history.length > 200) history.shift(); }
+  function undo() {
+    const h = history.pop(); if (!h) return;
+    excluded = h.excluded; included = h.included; edits = h.edits; mergeFrom = null; drag = null; run();
+  }
+  // Remove the points in `list` that fall on region c (to undo an exclude / include by clicking again).
+  const offRegion = (list, c) => list.filter(p => {
+    const xi = Math.round(p.x), yi = Math.round(p.y);
+    return !(yi >= 0 && yi < result.hEff && xi >= 0 && xi < src.width && result.labels[yi * src.width + xi] === c.id);
   });
+  view.addEventListener('click', ev => {
+    if (tool === 'exclude') {
+      const { x, y, c } = compAt(ev); if (!c || c.cls === 'small' || c.cls === 'annot') return;
+      if (c.cls === 'manual') { remember(); excluded = offRegion(excluded, c); }
+      else if (c.cls === 'ok' && c.kept) { remember(); included = offRegion(included, c); }
+      else if (c.cls === 'ok') { remember(); excluded.push({ x, y }); }
+      else if (c.cls === 'cluster') { remember(); included.push({ x, y }); }
+      else return;
+      run();
+    } else if (tool === 'merge') {
+      const { x, y, c } = compAt(ev);
+      if (!c || c.cls === 'small' || c.cls === 'annot') { mergeFrom = null; draw(); return; }
+      if (!mergeFrom) { mergeFrom = { x, y, id: c.id }; draw(); status('Merge: now click the other piece (Esc to cancel).'); return; }
+      if (c.id === mergeFrom.id) { mergeFrom = null; draw(); status(); return; }
+      remember(); edits.push({ t: 'merge', a: [mergeFrom.x, mergeFrom.y], b: [x, y] }); mergeFrom = null; run();
+    }
+  });
+  view.addEventListener('pointerdown', ev => {
+    if (!result || (tool !== 'add' && tool !== 'split') || ev.button !== 0) return;
+    const { x, y } = compAt(ev);
+    drag = { pts: [[x, y]] }; view.setPointerCapture(ev.pointerId); ev.preventDefault();
+  });
+  view.addEventListener('pointermove', ev => {
+    if (!drag) return;
+    const { x, y } = compAt(ev), last = drag.pts[drag.pts.length - 1];
+    if (tool === 'split') drag.pts = [drag.pts[0], [x, y]];
+    else if (Math.hypot(x - last[0], y - last[1]) >= 0.75) drag.pts.push([x, y]);
+    draw();
+  });
+  view.addEventListener('pointerup', () => {
+    if (!drag) return;
+    const P = drag.pts; drag = null;
+    let len = 0; for (let i = 1; i < P.length; i++) len += Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]);
+    if (tool === 'add' && P.length >= 3 && len >= 6) { remember(); edits.push({ t: 'add', pts: P }); run(); }
+    else if (tool === 'split' && len >= 3) { remember(); edits.push({ t: 'split', a: P[0], b: P[P.length - 1] }); run(); }
+    else draw();
+  });
+  view.addEventListener('pointercancel', () => { drag = null; draw(); });
+  $('tool').addEventListener('click', ev => { const b = ev.target.closest('button'); if (b) setTool(b.dataset.v); });
+  $('undoEdit').addEventListener('click', undo);
+  window.addEventListener('keydown', ev => {
+    if (ev.target.closest && ev.target.closest('input, select, textarea')) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') { ev.preventDefault(); undo(); return; }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const k = { e: 'exclude', d: 'add', s: 'split', m: 'merge' }[ev.key.toLowerCase()];
+    if (k) setTool(k);
+    else if (ev.key === 'Escape') { drag = null; mergeFrom = null; if (result) { draw(); status(); } }
+  });
+  setTool('exclude');
 
   /* ---------- Exports ---------- */
   function download(blob, fname) {
@@ -502,7 +585,10 @@
   $('showOverlay').addEventListener('change', draw);
   $('flatten').addEventListener('change', () => { $('bgCell').disabled = !$('flatten').checked; run(); });
   $('split').addEventListener('change', () => { $('splitStrength').disabled = !$('split').checked; run(); });
-  $('clearManual').addEventListener('click', () => { excluded = []; run(); });
+  $('clearManual').addEventListener('click', () => {
+    if (!excluded.length && !included.length && !edits.length) return;
+    remember(); excluded = []; included = []; edits = []; mergeFrom = null; run();
+  });
   $('zoomIn').addEventListener('click', () => setZoom(zoom * 1.25));
   $('zoomOut').addEventListener('click', () => setZoom(zoom / 1.25));
   $('zoomFit').addEventListener('click', () => { fitMode = true; applyZoom(); });

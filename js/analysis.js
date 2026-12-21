@@ -415,6 +415,101 @@
     return comps;
   }
 
+  /* Hand edits on the label image, applied in the order the user made them. Coordinates are working-image px.
+     add   { t:'add', pts:[[x,y],...] }  outline drawn by hand: its pixels become a new particle (taking them
+           from whatever region was there, so drawing over a bad outline replaces it).
+     split { t:'split', a:[x,y], b:[x,y] }  a cut line: every region it crosses is cut along the line and
+           each side becomes its own particle; the cut pixels go back to the side they touch.
+     merge { t:'merge', a:[x,y], b:[x,y] }  the regions under a and b become one particle.
+     Drawn, split and merged particles are forced to count (the user has judged them), so the cluster shape
+     rules are skipped for them. Returns { nLab, forced: Map(id -> 'added' | 'split' | 'merged') }. */
+  function applyEdits(labels, nLab, w, hEff, edits) {
+    const forced = new Map();
+    const at = p => {
+      const x = Math.round(p[0]), y = Math.round(p[1]);
+      return x >= 0 && y >= 0 && x < w && y < hEff ? labels[y * w + x] : 0;
+    };
+    for (const e of edits) {
+      if (e.t === 'add' && e.pts && e.pts.length >= 3) {
+        const P = e.pts;
+        let x0 = w, y0 = hEff, x1 = -1, y1 = -1;
+        for (const [x, y] of P) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+        x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(w - 1, Math.ceil(x1)); y1 = Math.min(hEff - 1, Math.ceil(y1));
+        const id = ++nLab; let cnt = 0;
+        for (let y = y0; y <= y1; y++) {
+          // Scanline fill: pixel centres inside the polygon (even-odd rule).
+          const yc = y + 0.5, xs = [];
+          for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
+            const [xa, ya] = P[i], [xb, yb] = P[j];
+            if ((ya > yc) !== (yb > yc)) xs.push(xa + (yc - ya) * (xb - xa) / (yb - ya));
+          }
+          xs.sort((a, b) => a - b);
+          for (let k = 0; k + 1 < xs.length; k += 2) {
+            for (let x = Math.max(x0, Math.ceil(xs[k] - 0.5)); x <= Math.min(x1, Math.floor(xs[k + 1] - 0.5)); x++) { labels[y * w + x] = id; cnt++; }
+          }
+        }
+        if (cnt) forced.set(id, 'added');
+      } else if (e.t === 'split') {
+        // A cut drawn a little short would leave the region joined, so extend each end of the line
+        // straight on while it is still inside a region the line touches.
+        let [ax, ay] = e.a, [bx, by] = e.b;
+        const len0 = Math.hypot(bx - ax, by - ay); if (len0 < 1) continue;
+        const ux = (bx - ax) / len0, uy = (by - ay) / len0, touched = new Set();
+        for (let t = 0; t <= len0; t += 0.5) { const L = at([ax + ux * t, ay + uy * t]); if (L) touched.add(L); }
+        const extend = (x, y, sx, sy) => {
+          for (let k = 0; k < 4 * (w + hEff); k++) { const L = at([x + sx * 0.5, y + sy * 0.5]); if (!L || !touched.has(L)) break; x += sx * 0.5; y += sy * 0.5; }
+          return [x + sx, y + sy];
+        };
+        [ax, ay] = extend(ax, ay, -ux, -uy); [bx, by] = extend(bx, by, ux, uy);
+        // Rasterise a 4-connected line (so 8-connected regions are really cut), only through labelled pixels.
+        const steps = Math.ceil(2 * Math.max(Math.abs(bx - ax), Math.abs(by - ay))) + 1;
+        const cut = new Set(), hit = new Set();
+        let px = -1, py = -1;
+        const mark = (x, y) => { if (x < 0 || y < 0 || x >= w || y >= hEff) return; const i = y * w + x; if (labels[i]) { cut.add(i); hit.add(labels[i]); } };
+        for (let k = 0; k <= steps; k++) {
+          const x = Math.floor(ax + (bx - ax) * k / steps), y = Math.floor(ay + (by - ay) * k / steps);
+          if (x === px && y === py) continue;
+          if (px >= 0 && x !== px && y !== py) mark(x, py);  // diagonal step: add the corner pixel
+          mark(x, y); px = x; py = y;
+        }
+        if (!hit.size) continue;
+        const owner = new Map(); for (const i of cut) { owner.set(i, labels[i]); labels[i] = 0; }
+        // Re-label each cut region by connectivity: the first piece keeps the id, the others get new ids.
+        const seen = new Uint8Array(w * hEff), stack = [], first = new Set(), origin = new Map();
+        for (let i = 0; i < w * hEff; i++) {
+          const L = labels[i]; if (!L || seen[i] || !hit.has(L)) continue;
+          const nid = first.has(L) ? ++nLab : L;
+          first.add(L); origin.set(nid, L);
+          if (nid !== L || !forced.has(L)) forced.set(nid, forced.get(L) || 'split');
+          stack.push(i); seen[i] = 1;
+          while (stack.length) {
+            const q = stack.pop(), x = q % w, y = (q - x) / w; labels[q] = nid;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+              const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= hEff) continue;
+              const r = yy * w + xx; if (!seen[r] && labels[r] === L) { seen[r] = 1; stack.push(r); }
+            }
+          }
+        }
+        // Give each cut pixel back to a neighbouring piece of the region it came from (so the cut costs no area).
+        for (let pass = 0; pass < 2; pass++) for (const [i, L] of owner) {
+          if (labels[i]) continue;
+          const x = i % w, y = (i - x) / w;
+          for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= hEff) continue;
+            const r = labels[yy * w + xx];
+            if (r && origin.get(r) === L) { labels[i] = r; break; }
+          }
+        }
+      } else if (e.t === 'merge') {
+        const la = at(e.a), lb = at(e.b);
+        if (!la || !lb || la === lb) continue;
+        for (let i = 0; i < w * hEff; i++) if (labels[i] === lb) labels[i] = la;
+        forced.delete(lb); forced.set(la, 'merged');
+      }
+    }
+    return { nLab, forced };
+  }
+
   // AI-mode cleanup of the particle mask: (1) fill small enclosed holes (the model sometimes leaves gaps
   // inside pale particles, which would otherwise split them), (2) drop blobs that contain no predicted core
   // (texture specks and fragments rather than particles).
@@ -526,6 +621,14 @@
       if (labels === cc.labels) labels = Int32Array.from(labels);
       growToEdge(labels, nLab, texResid, noise, w, hEff, (o.textureOpt && o.textureOpt.edgeFrac) || 0.2, (o.textureOpt && o.textureOpt.maxGrow) || 3, (o.textureOpt && o.textureOpt.growFloor) || 1);
     }
+    // 2c) The user's hand edits (draw, split, merge), replayed in order on every run so they survive
+    //     setting changes.
+    let forced = null;
+    if (o.edits && o.edits.length) {
+      if (labels === cc.labels) labels = Int32Array.from(labels);
+      const ed = applyEdits(labels, nLab, w, hEff, o.edits);
+      nLab = ed.nLab; forced = ed.forced;
+    }
     // 3) Measure each region: area, centroid, bounding box, edge contact, ellipse aspect ratio.
     const comps = measure(labels, nLab, w, hEff);
 
@@ -554,6 +657,7 @@
       c.dNm = 2 * Math.sqrt(c.area / Math.PI) * s;
       c.areaNm2 = c.area * s * s;
       c.feretMaxNm = c.feretMax * s; c.feretMinNm = c.feretMin * s;
+      if (forced && forced.has(c.id)) { c.cls = c.area ? (c.edge ? 'edge' : 'ok') : 'small'; c.edited = forced.get(c.id); continue; }
       if (c.area < (o.minArea || 1)) c.cls = 'small';
       else if (c.edge) c.cls = 'edge';
       else if (c.ar > (o.elongMax || 1.5) || (c.area >= SOLIDITY_MIN_AREA && c.solidity < (o.solidityMin || 0))) c.cls = 'cluster';
@@ -572,6 +676,13 @@
       if (xi < 0 || yi < 0 || xi >= w || yi >= hEff) continue;
       const L = labels[yi * w + xi];
       if (L && comps[L - 1].cls !== 'small' && comps[L - 1].cls !== 'annot') comps[L - 1].cls = 'manual';
+    }
+    // Regions the user kept although the shape rules flagged them as a cluster.
+    for (const p of o.included || []) {
+      const xi = Math.round(p.x), yi = Math.round(p.y);
+      if (xi < 0 || yi < 0 || xi >= w || yi >= hEff) continue;
+      const L = labels[yi * w + xi];
+      if (L && comps[L - 1].cls === 'cluster') { comps[L - 1].cls = 'ok'; comps[L - 1].kept = true; }
     }
 
     const t1 = (typeof performance !== 'undefined' ? performance.now() : Date.now());

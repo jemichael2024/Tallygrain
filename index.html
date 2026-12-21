@@ -114,10 +114,15 @@
     </section>
 
     <section class="group">
-      <h2>Edits</h2>
-      <p class="hint">Click a particle in the image to exclude it, click again to bring it back.</p>
+      <h2>Fix by hand</h2>
+      <p class="hint" id="toolHint"></p>
       <div class="readout"><span>Excluded by hand</span><b id="manualCount">0</b></div>
-      <button class="btn small" id="clearManual" type="button">Clear exclusions</button>
+      <p class="hint" id="editCount"></p>
+      <div class="row-between">
+        <button class="btn small" id="undoEdit" type="button" disabled>Undo</button>
+        <button class="btn small" id="clearManual" type="button">Clear all edits</button>
+      </div>
+      <p class="hint">Edits are kept when you change settings. Keys: E exclude, D draw, S split, M merge, Ctrl/⌘+Z undo, Esc cancel.</p>
     </section>
   </aside>
 
@@ -128,6 +133,13 @@
         <span><i class="sw cluster"></i>Cluster</span>
         <span><i class="sw edge"></i>Edge</span>
         <span><i class="sw manual"></i>Excluded</span>
+        <span><i class="sw added"></i>Your edits</span>
+      </div>
+      <div class="seg four tools" role="radiogroup" id="tool" aria-label="Edit tool">
+        <button type="button" role="radio" aria-checked="true" data-v="exclude" title="Click a particle to exclude or include it (E)">Exclude</button>
+        <button type="button" role="radio" aria-checked="false" data-v="add" title="Drag around a missed particle to add it (D)">Draw</button>
+        <button type="button" role="radio" aria-checked="false" data-v="split" title="Drag a line across touching particles to cut them apart (S)">Split</button>
+        <button type="button" role="radio" aria-checked="false" data-v="merge" title="Click two pieces of one particle to join them (M)">Merge</button>
       </div>
       <div class="zoom">
         <label class="check"><input type="checkbox" id="showOverlay" checked> Outlines</label>
