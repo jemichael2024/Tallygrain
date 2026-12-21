@@ -21,9 +21,9 @@
     <div class="tb-group">
       <label class="btn" for="file">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v10M5.5 7.5 10 3l4.5 4.5M4 15.5h12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        Open image
+        Open images
       </label>
-      <input type="file" id="file" accept="image/*" hidden>
+      <input type="file" id="file" accept="image/*" multiple hidden>
       <select id="sample" class="select" aria-label="Load a sample image"></select>
     </div>
     <div class="tb-file" id="filename">–</div>
@@ -156,8 +156,25 @@
   </main>
 
   <aside class="results" aria-label="Results">
+    <section class="group" id="batchGroup" hidden>
+      <div class="row-between"><h2>Images</h2><span class="hint" id="batchBusy"></span></div>
+      <ul class="batch-list" id="batchList"></ul>
+      <p class="hint" id="batchNote"></p>
+      <div class="row-between">
+        <label class="btn small" for="file">Add images</label>
+        <button class="btn small" id="settingsAll" type="button" title="Use the detection settings on screen for every image. Each image keeps its own scale, crop and hand edits.">Settings to all</button>
+        <button class="btn small" id="clearBatch" type="button">Clear</button>
+      </div>
+      <p class="hint">Each image keeps its own scale, settings and hand edits. Click one to check or fix it.</p>
+    </section>
     <section class="group">
       <h2>Size distribution</h2>
+      <div class="field" id="scopeField" hidden><label for="scope">Results for</label>
+        <div class="seg" role="radiogroup" id="scope">
+          <button type="button" role="radio" aria-checked="true" data-v="image">This image</button>
+          <button type="button" role="radio" aria-checked="false" data-v="all" id="scopeAll">All images</button>
+        </div>
+      </div>
       <div class="field"><label for="sizeMeasure">Report size as</label>
         <div class="seg three" role="radiogroup" id="sizeMeasure">
           <button type="button" role="radio" aria-checked="true" data-v="eq">Circle d</button>
@@ -173,7 +190,7 @@
       <canvas id="hist" height="170"></canvas>
     </section>
     <section class="group grow">
-      <h2>Particles</h2>
+      <h2>Particles (this image)</h2>
       <div class="table-wrap">
         <table id="table">
           <thead><tr><th>#</th><th>d (nm)</th><th title="Longest caliper width">Feret max</th><th title="Shortest caliper width">Feret min</th><th>AR</th></tr></thead>

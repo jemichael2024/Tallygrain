@@ -48,6 +48,12 @@
   const MODELS = { supported: 'models/tallygrain-unet.onnx', dispersed: 'models/tallygrain-unet-dispersed.onnx' };
   const sessions = {}; let aiModel = 'auto', probs = {}, choice = null;
   let scaleBox = null, ocrWorker = null, scaleJob = 0;
+  // Batch: every opened image is kept with its own settings and hand edits, so several images of one
+  // sample can be combined into one distribution. Samples are shown on their own and are not part of it.
+  let images = [];              // [{ name, img (ImageData), sf, settings, excluded, included, edits, history, bar, annotBoxes, msgs, probs, particles, scaled }]
+  let cur = null;               // the batch entry on screen (null while a sample is shown)
+  let scope = 'image';          // results for 'image' (the one on screen) or 'all' (every image in the batch)
+  let runWaiters = [];          // resolved when run() has produced a result (the AI model is async)
 
   /* ---------- Synthetic sample ---------- */
   function rng(s) { return function () { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
@@ -88,11 +94,19 @@
     $('autoThr').checked = true; $('thr').disabled = true;
   }
 
-  function afterLoad(label) {
+  function afterLoad(label, entry) {
     scaleBox = null; annotBoxes = []; scaleJob++; scaleMsg(''); $('scaleBusy').textContent = '';
-    srcData = sctx.getImageData(0, 0, src.width, src.height);
+    srcData = entry && entry.img ? entry.img : sctx.getImageData(0, 0, src.width, src.height);
+    if (entry && !entry.img) { entry.img = srcData; entry = null; }  // a new batch image: nothing to restore
     view.width = src.width; view.height = src.height;
-    excluded = []; included = []; edits = []; history = []; drag = null; mergeFrom = null; updateEditUi();
+    excluded = []; included = []; edits = []; history = []; drag = null; mergeFrom = null;
+    if (entry && entry.img) {  // reopening a batch image: bring back its edits and scale-bar box
+      ({ excluded, included, edits, history, annotBoxes } = entry);
+      excluded = excluded.slice(); included = included.slice(); edits = edits.slice(); history = history.slice(); annotBoxes = annotBoxes.slice();
+      if (entry.bar) scaleBox = { bar: entry.bar, img: srcData };
+      probs = entry.probs || {}; probFor = null;
+    }
+    updateEditUi();
     selected = 0; name = label; fitMode = true;
     $('filename').textContent = label + '  ·  ' + Math.round(src.width / scaleFactor) + ' × ' + Math.round(src.height / scaleFactor) + ' px';
     applyZoom();
@@ -100,6 +114,7 @@
   }
 
   function loadSample(id) {
+    leaveEntry(); setScope('image');
     const s = SAMPLES.find(x => x.id === id) || SAMPLES[0];
     $('sample').value = s.id;
     if (s.gen) {
@@ -130,10 +145,13 @@
     sctx.drawImage(img, 0, 0, src.width, src.height);
   }
 
+  // Open one image file as a new batch entry. Resolves once the scale bar has been read and the image analysed.
   function loadFile(file) {
-    if (!file || !/^image\//.test(file.type)) { status('That file is not an image. Use PNG, JPG, BMP or a browser-readable TIFF.'); return; }
+    if (!file || !/^image\//.test(file.type)) { status('That file is not an image. Use PNG, JPG, BMP or a browser-readable TIFF.'); return Promise.resolve(); }
+    return new Promise(done => {
     const url = URL.createObjectURL(file), img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
+      leaveEntry();
       truth = null; drawImage(img); URL.revokeObjectURL(url);
       $('sample').value = '';
       const px = sctx.getImageData(0, 0, src.width, src.height).data;
@@ -144,11 +162,121 @@
       setSettings({ barNm: $('barNm').value, barPx: $('barPx').value, crop, bright: pol.bright, minArea: 20, elong: 1.5, method });  // keep the chosen method
       $('polAuto').textContent = 'Auto-detected: ' + (pol.bright ? 'bright' : 'dark') + ' particles' + (pol.confident ? '.' : ' (unsure, check the outlines).') + ' Click to change.';
       $('cropAuto').textContent = strip ? 'Info strip found: ignoring the bottom ' + crop + '% (darkened).' : 'No info strip found, so the whole image is used.';
-      afterLoad(file.name);
-      detectScale();
+      const entry = { name: file.name, sf: scaleFactor, particles: [], scaled: false };
+      images.push(entry); cur = entry;
+      afterLoad(file.name, entry);
+      await detectScale();
+      saveEntry(); renderBatch(); done();
     };
-    img.onerror = () => status('The browser could not read ' + file.name + '. 16-bit TIFFs often fail; export as PNG first.');
+    img.onerror = () => { status('The browser could not read ' + file.name + '. 16-bit TIFFs often fail; export as PNG first.'); done(); };
     img.src = url;
+    });
+  }
+  // Open several files: each becomes a batch image. Starting from a sample begins a fresh batch.
+  let loading = false;
+  async function loadFiles(list) {
+    const files = [...list].filter(f => f && /^image\//.test(f.type));
+    if (!files.length) { if (list.length) status('That file is not an image. Use PNG, JPG, BMP or a browser-readable TIFF.'); return; }
+    if (loading) { status('Still opening the previous images, try again in a moment.'); return; }
+    loading = true;
+    try {
+      for (let k = 0; k < files.length; k++) {
+        if (files.length > 1) $('batchBusy').textContent = 'opening ' + (k + 1) + ' of ' + files.length + '…';
+        await loadFile(files[k]);
+      }
+    } finally { loading = false; $('batchBusy').textContent = ''; }
+    if (files.length > 1 && images.length > 1) setScope('all');
+    renderBatch();
+  }
+
+  /* ---------- Batch ---------- */
+  const SETTING_IDS = ['barNm', 'barPx', 'crop', 'minArea', 'elong', 'solid', 'thr', 'bgCell', 'splitStrength', 'texSens'];
+  const CHECK_IDS = ['autoThr', 'flatten', 'split'];
+  function getSettings() {
+    const o = { bright, method, texture, aiModel };
+    for (const id of SETTING_IDS) o[id] = $(id).value;
+    for (const id of CHECK_IDS) o[id] = $(id).checked;
+    return o;
+  }
+  function applySettings(o, keepScale) {
+    for (const id of SETTING_IDS) if (!(keepScale && (id === 'barNm' || id === 'barPx' || id === 'crop'))) $(id).value = o[id];
+    for (const id of CHECK_IDS) $(id).checked = o[id];
+    $('thr').disabled = $('autoThr').checked; $('thrVal').textContent = $('thr').value;
+    $('bgCell').disabled = !$('flatten').checked; $('splitStrength').disabled = !$('split').checked;
+    setPolarity(o.bright); setMethod(o.method); setTexture(o.texture);
+    if (o.aiModel !== aiModel) setAiModel(o.aiModel);
+  }
+  // Copy what is on screen into the current batch entry.
+  function saveEntry() {
+    const e = cur; if (!e) return;
+    e.settings = getSettings();
+    e.excluded = excluded.slice(); e.included = included.slice(); e.edits = edits.slice(); e.history = history.slice();
+    e.annotBoxes = annotBoxes.slice(); e.bar = scaleBox && scaleBox.img === srcData ? scaleBox.bar : null;
+    e.msgs = { polAuto: $('polAuto').textContent, cropAuto: $('cropAuto').textContent, scaleAuto: $('scaleAuto').textContent };
+    if (probs.img === srcData) e.probs = probs;
+  }
+  function leaveEntry() { saveEntry(); cur = null; }
+  function openEntry(e) {
+    if (e === cur) return;
+    saveEntry(); cur = e;
+    src.width = e.img.width; src.height = e.img.height; sctx.putImageData(e.img, 0, 0);
+    scaleFactor = e.sf; truth = null; $('sample').value = '';
+    applySettings(e.settings);
+    afterLoad(e.name, e);
+    $('polAuto').textContent = e.msgs.polAuto; $('cropAuto').textContent = e.msgs.cropAuto; scaleMsg(e.msgs.scaleAuto);
+    renderBatch();
+  }
+  function runAndWait() { return new Promise(r => { runWaiters.push(r); run(); }); }
+  // Particles of every batch image that has a scale, each tagged with its image.
+  function batchParticles() {
+    const out = [];
+    images.forEach((e, k) => { if (e.scaled) for (const p of e.particles) out.push({ ...p, img: k + 1, imgName: e.name }); });
+    return out;
+  }
+  function setScope(sc) {
+    scope = sc;
+    $('scope').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === sc)));
+    if (result) { refreshSummary(); renderStats(); drawHist(); }
+  }
+  function refreshSummary() {
+    summary = A.summarize(scope === 'all' && images.length ? batchParticles() : result.comps, sizeMeasure);
+    if (scope === 'all') { summary.clusters = images.reduce((a, e) => a + (e.clusters || 0), 0); summary.edge = images.reduce((a, e) => a + (e.edge || 0), 0); }
+  }
+  const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  function renderBatch() {
+    $('batchGroup').hidden = !images.length;
+    $('scopeField').hidden = images.length < 2;
+    if (images.length < 2 && scope === 'all') setScope('image');
+    $('scopeAll').textContent = 'All ' + images.length + ' images';
+    $('batchList').innerHTML = images.map((e, k) => {
+      const s = A.summarize(e.particles, sizeMeasure);
+      return '<li data-k="' + k + '"' + (e === cur ? ' class="sel"' : '') + '><span class="bi-name" title="' + esc(e.name) + '">' + (k + 1) + '. ' + esc(e.name) + '</span>' +
+        '<span class="bi-n">' + (e.scaled ? s.n + ' · D50 ' + fmt(s.d50) + ' nm' : '<em>no scale</em>') + '</span>' +
+        '<button type="button" class="bi-x" data-x="' + k + '" aria-label="Remove ' + esc(e.name) + ' from the batch" title="Remove">×</button></li>';
+    }).join('');
+    const missing = images.filter(e => !e.scaled).length;
+    $('batchNote').textContent = missing ? missing + ' image' + (missing > 1 ? 's have' : ' has') + ' no scale yet and ' + (missing > 1 ? 'are' : 'is') + ' left out of the combined result.' : '';
+  }
+  function removeEntry(k) {
+    const e = images[k]; if (!e) return;
+    images.splice(k, 1);
+    if (e === cur) { cur = null; if (images.length) openEntry(images[Math.min(k, images.length - 1)]); else loadSample('gold'); }
+    renderBatch(); if (result) { refreshSummary(); renderStats(); drawHist(); }
+  }
+  // Use the detection settings on screen for every batch image (each keeps its own scale, crop and edits).
+  async function settingsToAll() {
+    if (!cur || images.length < 2 || loading) return;
+    loading = true;
+    const home = cur, st = getSettings();
+    try {
+      for (const e of images) {
+        if (e === home) continue;
+        $('batchBusy').textContent = 'updating ' + e.name + '…';
+        openEntry(e); applySettings(st, true); await runAndWait();
+      }
+      saveEntry();
+      openEntry(home); await runAndWait();
+    } finally { loading = false; $('batchBusy').textContent = ''; }
   }
 
   /* ---------- Analysis ---------- */
@@ -312,11 +440,19 @@
       if ($('autoThr').checked) { $('thr').value = result.autoThreshold; }
       $('thrVal').textContent = result.threshold;
     }
-    summary = A.summarize(result.comps, sizeMeasure);
-    $('manualCount').textContent = summary.manual;
+    if (cur && cur.img === srcData) {
+      cur.particles = result.comps.filter(c => c.cls === 'ok').map(c => ({ cls: 'ok', dNm: c.dNm, feretMaxNm: c.feretMaxNm, feretMinNm: c.feretMinNm, areaNm2: c.areaNm2, ar: c.ar, cx: c.cx / scaleFactor, cy: c.cy / scaleFactor }));
+      cur.scaled = isFinite(s);
+      const cnt = k => result.comps.filter(c => c.cls === k).length;
+      cur.clusters = cnt('cluster'); cur.edge = cnt('edge');
+      saveEntry(); renderBatch();
+    }
+    refreshSummary();
+    $('manualCount').textContent = result.comps.filter(c => c.cls === 'manual').length;
     updateEditUi();
     draw(); renderStats(); renderTable(); drawHist();
     status();
+    runWaiters.splice(0).forEach(f => f());
   }
 
   /* ---------- Rendering ---------- */
@@ -387,7 +523,7 @@
     const bins = Math.min(24, Math.max(6, Math.round(Math.sqrt(ds.length)))), bw = (hi - lo) / bins || 1;
     const cnt = new Array(bins).fill(0); ds.forEach(v => cnt[Math.min(bins - 1, Math.floor((v - lo) / bw))]++);
     const max = Math.max(...cnt), pl = 30, pr = 10, pt = target ? 30 : 8, pb = 24, iw = W - pl - pr, ih = H - pt - pb;
-    if (target) { g.font = '13px sans-serif'; g.fillText((name || 'image') + '  ·  ' + SIZE_NAMES[sizeMeasure][0] + '  ·  n = ' + ds.length + '  ·  mean ' + fmt(summary.mean) + ' nm', pl, 18); g.font = '11px monospace'; }
+    if (target) { g.font = '13px sans-serif'; g.fillText((scope === 'all' ? images.length + ' images combined' : (name || 'image')) + '  ·  ' + SIZE_NAMES[sizeMeasure][0] + '  ·  n = ' + ds.length + '  ·  mean ' + fmt(summary.mean) + ' nm', pl, 18); g.font = '11px monospace'; }
     g.strokeStyle = line; g.lineWidth = 1;
     for (let k = 0; k <= 2; k++) {
       const y = pt + ih - ih * k / 2;
@@ -543,15 +679,27 @@
   const base = () => (name || 'tallygrain').replace(/\.[^.]+$/, '');
   $('exportCsv').addEventListener('click', () => {
     if (!result) return;
+    const how = method === 'ai' ? 'AI model (' + (choice ? choice.pick : '') + (aiModel === 'auto' ? ', auto' : '') + ')' : 'threshold ' + result.threshold;
+    const stats = '# summary statistics use: ' + SIZE_NAMES[sizeMeasure][0] + '\n# n=' + summary.n + ', mean=' + fmt(summary.mean, 2) + ' nm, sd=' + fmt(summary.sd, 2) + ' nm, D10=' + fmt(summary.d10, 2) + ', D50=' + fmt(summary.d50, 2) + ', D90=' + fmt(summary.d90, 2) + '\n';
+    const cols = p => [p.dNm.toFixed(2), p.feretMaxNm.toFixed(2), p.feretMinNm.toFixed(2), p.areaNm2.toFixed(1), p.ar.toFixed(3), p.cx.toFixed(1), p.cy.toFixed(1)];
+    const hdr = 'eq_diameter_nm,feret_max_nm,feret_min_nm,area_nm2,aspect_ratio,x_px,y_px';
+    if (scope === 'all') {
+      const used = images.filter(e => e.scaled);
+      const head = '# Tallygrain export, ' + used.length + ' images combined' + (used.length < images.length ? ' (' + (images.length - used.length) + ' without a scale left out)' : '') + '\n' +
+        used.map(e => '# image ' + (images.indexOf(e) + 1) + ': ' + e.name.replace(/[\r\n]/g, ' ') + ', ' + (parseFloat(e.settings.barNm) / parseFloat(e.settings.barPx)).toFixed(4) + ' nm/px, ' + e.particles.length + ' particles').join('\n') + '\n' + stats;
+      const rows = batchParticles().map((p, k) => [k + 1, p.img, '"' + p.imgName.replace(/"/g, '""') + '"', ...cols(p)].join(','));
+      download(new Blob([head + 'id,image,image_name,' + hdr + '\n' + rows.join('\n') + '\n'], { type: 'text/csv' }), 'tallygrain_batch_particles.csv');
+      return;
+    }
     const s = nmPerPx() * scaleFactor;
-    const rows = result.comps.filter(c => c.cls === 'ok').map((c, k) => [k + 1, c.dNm.toFixed(2), c.feretMaxNm.toFixed(2), c.feretMinNm.toFixed(2), c.areaNm2.toFixed(1), c.ar.toFixed(3), (c.cx / scaleFactor).toFixed(1), (c.cy / scaleFactor).toFixed(1)].join(','));
-    const head = '# Tallygrain export, image: ' + name + ', scale: ' + s.toFixed(4) + ' nm/px, method: ' + (method === 'ai' ? 'AI model (' + (choice ? choice.pick : '') + (aiModel === 'auto' ? ', auto' : '') + ')' : 'threshold ' + result.threshold) + '\n# summary statistics use: ' + SIZE_NAMES[sizeMeasure][0] + '\n# n=' + summary.n + ', mean=' + fmt(summary.mean, 2) + ' nm, sd=' + fmt(summary.sd, 2) + ' nm, D10=' + fmt(summary.d10, 2) + ', D50=' + fmt(summary.d50, 2) + ', D90=' + fmt(summary.d90, 2) + '\n';
-    download(new Blob([head + 'id,eq_diameter_nm,feret_max_nm,feret_min_nm,area_nm2,aspect_ratio,x_px,y_px\n' + rows.join('\n') + '\n'], { type: 'text/csv' }), base() + '_particles.csv');
+    const rows = result.comps.filter(c => c.cls === 'ok').map((c, k) => [k + 1, ...cols({ ...c, cx: c.cx / scaleFactor, cy: c.cy / scaleFactor })].join(','));
+    const head = '# Tallygrain export, image: ' + name + ', scale: ' + s.toFixed(4) + ' nm/px, method: ' + how + '\n' + stats;
+    download(new Blob([head + 'id,' + hdr + '\n' + rows.join('\n') + '\n'], { type: 'text/csv' }), base() + '_particles.csv');
   });
   $('exportPng').addEventListener('click', () => {
     if (!summary) return;
     const c = document.createElement('canvas'); drawHist(c);
-    c.toBlob(b => b && download(b, base() + '_histogram.png'), 'image/png');
+    c.toBlob(b => b && download(b, (scope === 'all' ? 'tallygrain_batch' : base()) + '_histogram.png'), 'image/png');
   });
 
   /* ---------- Controls ---------- */
@@ -575,7 +723,7 @@
   }
   $('sizeMeasure').addEventListener('click', ev => {
     const b = ev.target.closest('button'); if (!b) return; setSizeMeasure(b.dataset.v);
-    if (result) { summary = A.summarize(result.comps, sizeMeasure); renderStats(); drawHist(); }
+    if (result) { refreshSummary(); renderStats(); drawHist(); renderBatch(); }
   });
   setSizeMeasure('eq');
   $('texture').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setTexture(b.dataset.v); run(); });
@@ -597,15 +745,22 @@
     selected = +tr.dataset.id === selected ? 0 : +tr.dataset.id;
     draw(); renderTable();
   });
-  $('file').addEventListener('change', ev => { loadFile(ev.target.files[0]); ev.target.value = ''; });
+  $('file').addEventListener('change', ev => { const f = [...ev.target.files]; ev.target.value = ''; loadFiles(f); });
+  $('scope').addEventListener('click', ev => { const b = ev.target.closest('button'); if (b) setScope(b.dataset.v); });
+  $('batchList').addEventListener('click', ev => {
+    const x = ev.target.closest('[data-x]'); if (x) { removeEntry(+x.dataset.x); return; }
+    const li = ev.target.closest('li[data-k]'); if (li && !loading) openEntry(images[+li.dataset.k]);
+  });
+  $('settingsAll').addEventListener('click', settingsToAll);
+  $('clearBatch').addEventListener('click', () => { if (loading) return; images = []; cur = null; loadSample('gold'); renderBatch(); });
   $('sample').innerHTML = '<option value="" disabled>Load a sample…</option>' + SAMPLES.map(s => '<option value="' + s.id + '">' + s.label + '</option>').join('');
   $('sample').addEventListener('change', ev => loadSample(ev.target.value));
 
   const stage = $('stage');
   ['dragenter', 'dragover'].forEach(t => stage.addEventListener(t, ev => { ev.preventDefault(); $('drop').hidden = false; }));
   ['dragleave', 'drop'].forEach(t => stage.addEventListener(t, ev => { ev.preventDefault(); if (t === 'dragleave' && stage.contains(ev.relatedTarget)) return; $('drop').hidden = true; }));
-  stage.addEventListener('drop', ev => { const f = ev.dataTransfer.files[0]; if (f) loadFile(f); });
-  window.addEventListener('paste', ev => { const f = [...(ev.clipboardData?.files || [])][0]; if (f) loadFile(f); });
+  stage.addEventListener('drop', ev => { if (ev.dataTransfer.files.length) loadFiles(ev.dataTransfer.files); });
+  window.addEventListener('paste', ev => { const f = [...(ev.clipboardData?.files || [])]; if (f.length) loadFiles(f); });
 
   let timer = 0;
   function schedule() { clearTimeout(timer); timer = setTimeout(run, 120); }

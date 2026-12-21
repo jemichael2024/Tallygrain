@@ -143,3 +143,14 @@ tbody tr.sel { background: color-mix(in srgb, var(--accent) 18%, transparent); }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Batch image list */
+.batch-list { list-style: none; margin: 0 0 6px; padding: 0; border: 1px solid var(--line); border-radius: 6px; max-height: 180px; overflow: auto; }
+.batch-list li { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; padding: 5px 4px 5px 8px; font-size: 12px; cursor: pointer; border-top: 1px solid var(--line); }
+.batch-list li:first-child { border-top: 0; }
+.batch-list li:hover { background: var(--raised); }
+.batch-list li.sel { background: var(--raised); box-shadow: inset 3px 0 0 var(--accent); }
+.batch-list .bi-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batch-list .bi-n { font-family: var(--f-mono); color: var(--muted); white-space: nowrap; }
+.batch-list .bi-x { border: 0; background: none; color: var(--muted); font-size: 15px; line-height: 1; cursor: pointer; padding: 0 4px; }
+.batch-list .bi-x:hover { color: var(--cluster); }

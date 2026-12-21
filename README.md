@@ -27,6 +27,8 @@ The app has a settings sidebar (scale, polarity, threshold, filters), a zoomable
 
 **Fixing results by hand.** The tool bar above the image has four tools. *Exclude* (E): click a particle to drop it, or click an orange cluster to count it as one particle. *Draw* (D): drag around a particle that was missed or outlined badly. *Split* (S): drag a line across touching particles. *Merge* (M): click two pieces of an over-split particle. Ctrl/⌘+Z undoes. Edits are replayed on every re-analysis, so they survive setting changes, and the particles you touched are outlined in green.
 
+**Several images of one sample.** A good size distribution needs a few hundred particles, which usually means several images. Open (or drop) several images at once, or use *Add images*: each one is analysed with its own scale, settings and hand edits, and *Results for: All images* combines them into one set of statistics, one histogram and one CSV (with an image column). Click an image in the list to check or fix it. *Settings to all* copies the detection settings on screen to every image, keeping each image's own scale, crop and edits. Images without a scale are left out of the combined result and flagged in the list.
+
 **Info strips.** When you open an image, Tallygrain looks for a microscope info strip (a flat band of text under the image) and ignores only that band. Without one the whole image is used, and a scale bar drawn on the image is not counted as a particle.
 
 ## How the prototype measures
