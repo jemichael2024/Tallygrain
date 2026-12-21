@@ -16,11 +16,14 @@ fs.mkdirSync(out, { recursive: true });
     const bar = SB.findBar(png.data, png.width, png.height);
     let label = null, texts = {};
     if (bar) {
-      const results = [];
-      for (const c of SB.labelCrops(png.data, png.width, png.height, bar)) {
+      const results = []; let psm = PSM.SPARSE_TEXT; await worker.setParameters({ tessedit_pageseg_mode: psm });
+      // Same order as the app: tight text-line crops first (read as one line), then the wide boxes.
+      for (const c of SB.labelLines(png.data, png.width, png.height, bar).concat(SB.labelCrops(png.data, png.width, png.height, bar))) {
+        const want = c.psm === 7 ? PSM.SINGLE_LINE : PSM.SPARSE_TEXT;
+        if (want !== psm) { await worker.setParameters({ tessedit_pageseg_mode: want }); psm = want; }
         const o = new PNG({ width: c.width, height: c.height }); o.data = Buffer.from(c.data);
         const r = (await worker.recognize(PNG.sync.write(o), {}, { text: true, blocks: true })).data;
-        texts[c.name] = r.text.replace(/\s+/g, ' ').trim();
+        texts[c.name] = r.text.replace(/\s+/g, ' ').trim() + ' {' + Math.round(r.confidence) + '}';
         const lines = []; for (const bl of r.blocks || []) for (const pa of bl.paragraphs) for (const ln of pa.lines) lines.push({ text: ln.text, bbox: ln.bbox, confidence: ln.confidence });
         results.push({ crop: c, text: r.text, confidence: r.confidence, lines });
         const sofar = SB.pickLabel(bar, results); if (sofar && sofar.score >= 80) break;  // good enough: stop early (same as the app)

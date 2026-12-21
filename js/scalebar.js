@@ -148,6 +148,157 @@
     return out;
   }
 
+  /* Tight text-line crops next to the bar. The wide crops above binarise a whole box, so on a grainy support
+     or behind shadowed ("embossed") lettering the texture comes out as ink and OCR reads garbage. Here we
+     instead look for the label's letters themselves: pixels that stand out from the local background
+     (in the bar's direction, or the opposite one for light-on-dark lettering), grouped into connected
+     blobs, then into a row of similar-height blobs next to the bar. Only that row's blobs are drawn, black on
+     white and scaled to a fixed letter height, so the grain around the label never reaches OCR. Each crop is
+     read as a single text line (psm 7). Returns crops in the same format as labelCrops. */
+  function labelLines(rgba, w, h, bar) {
+    const g = gray(rgba, w * h), L = bar.len, t = Math.max(2, bar.thick);
+    const maxH = Math.max(12, Math.min(0.15 * h, 0.35 * L + 4 * t));
+    const x0 = Math.max(0, Math.round(bar.x0 - 0.6 * L)), x1 = Math.min(w - 1, Math.round(bar.x1 + 1.0 * L));
+    const y0 = Math.max(0, Math.round(bar.y0 - 2.5 * maxH)), y1 = Math.min(h - 1, Math.round(bar.y1 + 2.5 * maxH));
+    const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+    if (cw < 12 || ch < 8) return [];
+    const inBar = (x, y) => x + x0 >= bar.x0 - 1 && x + x0 <= bar.x1 + 1 && y + y0 >= bar.y0 - 1 && y + y0 <= bar.y1 + 1;
+    // Local background: mean over a window a little larger than a letter, leaving out the bar itself
+    // (a label printed right against the bar would otherwise sit on a background pulled towards the bar's colour).
+    const r = Math.max(4, Math.round(maxH * 0.6)), W1 = cw + 1, I = new Float64Array(W1 * (ch + 1)), C = new Float64Array(W1 * (ch + 1));
+    for (let y = 0; y < ch; y++) {
+      let row = 0, cnt = 0;
+      for (let x = 0; x < cw; x++) {
+        if (!inBar(x, y)) { row += g[(y0 + y) * w + x0 + x]; cnt++; }
+        I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + row; C[(y + 1) * W1 + x + 1] = C[y * W1 + x + 1] + cnt;
+      }
+    }
+    const box = (A, xa, xb, ya, yb) => A[yb * W1 + xb] - A[ya * W1 + xb] - A[yb * W1 + xa] + A[ya * W1 + xa];
+    const mean = (x, y) => {
+      const xa = Math.max(0, x - r), xb = Math.min(cw, x + r + 1), ya = Math.max(0, y - r), yb = Math.min(ch, y + r + 1);
+      return box(I, xa, xb, ya, yb) / Math.max(1, box(C, xa, xb, ya, yb));
+    };
+    const diff = new Float32Array(cw * ch);
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) diff[y * cw + x] = g[(y0 + y) * w + x0 + x] - mean(x, y);
+    // Noise level of the background (robust: median absolute deviation).
+    const ad = Array.from(diff, Math.abs).sort((a, b) => a - b), noise = 1.4826 * ad[ad.length >> 1];
+    const out = [];
+    const passes = [];
+    for (const dir of [bar.bright ? 1 : -1, bar.bright ? -1 : 1]) {
+      // Two thresholds: a fraction of the strongest local contrast in this direction (letters are usually the
+      // strongest marks), and a multiple of the background noise (when something else is stronger).
+      const vals = [];
+      for (let i = 0; i < cw * ch; i++) { const v = dir * diff[i]; if (v > 0) vals.push(v); }
+      if (vals.length < 20) continue;
+      vals.sort((a, b) => a - b);
+      const top = vals[Math.floor(0.995 * (vals.length - 1))];
+      const ts = [];
+      for (const t of [0.45 * top, 4 * noise, 0.3 * top, 3 * noise]) { const v = Math.max(15, t); if (!ts.some(u => Math.abs(u - v) < 0.15 * u)) ts.push(v); }
+      for (const t of ts) passes.push([dir, t]);
+    }
+    for (const [dir, thr] of passes) {
+      const M = new Uint8Array(cw * ch);
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (dir * diff[y * cw + x] > thr && !inBar(x, y)) M[y * cw + x] = 1;
+      // 8-connected blobs with their bounding boxes.
+      const lab = new Int32Array(cw * ch), blobs = [], st = [];
+      for (let i = 0; i < cw * ch; i++) {
+        if (!M[i] || lab[i]) continue;
+        const b = { x0: cw, y0: ch, x1: 0, y1: 0, n: 0, id: blobs.length + 1 }; lab[i] = b.id; st.push(i);
+        while (st.length) {
+          const q = st.pop(), qx = q % cw, qy = (q - qx) / cw; b.n++;
+          if (qx < b.x0) b.x0 = qx; if (qx > b.x1) b.x1 = qx; if (qy < b.y0) b.y0 = qy; if (qy > b.y1) b.y1 = qy;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const xx = qx + dx, yy = qy + dy; if (xx < 0 || yy < 0 || xx >= cw || yy >= ch) continue;
+            const j = yy * cw + xx; if (M[j] && !lab[j]) { lab[j] = b.id; st.push(j); }
+          }
+        }
+        blobs.push(b);
+      }
+      // Letter-like blobs: 5 px to maxH tall, not too sparse. Wide blobs are allowed: letters often touch
+      // (or are joined by noise) and then a whole word is one blob.
+      const cand = blobs.filter(b => { const bh = b.y1 - b.y0 + 1, bw = b.x1 - b.x0 + 1; return bh >= 5 && bh <= maxH && bw <= 1.3 * L && b.n >= 0.1 * bh * bw; });
+      cand.sort((a, b) => a.x0 - b.x0);
+      // Rows: chain blobs left to right that overlap vertically and sit within ~1.2 letter heights of each other.
+      const used = new Set();
+      for (const seed of cand) {
+        if (used.has(seed)) continue;
+        const row = [seed]; let last = seed, rowH = seed.y1 - seed.y0 + 1;
+        for (const b of cand) {
+          if (b === seed || used.has(b) || b.x0 <= last.x0) continue;
+          const bhh = b.y1 - b.y0 + 1;
+          if (bhh < 0.4 * rowH) continue;  // a grain speck in the gap between letters: skip it, do not end the row
+          const hh = Math.max(last.y1 - last.y0, b.y1 - b.y0) + 1;
+          const vov = Math.min(last.y1, b.y1) - Math.max(last.y0, b.y0) + 1;
+          const hs = (b.y1 - b.y0 + 1) / (last.y1 - last.y0 + 1);
+          if (b.x0 - last.x1 <= 1.2 * hh && vov >= 0.4 * Math.min(last.y1 - last.y0 + 1, b.y1 - b.y0 + 1) && hs > 0.3 && hs < 3.3) { row.push(b); last = b; rowH = Math.max(rowH, bhh); }
+        }
+        // Keep letters of about the row's typical height (drops grain specks that happened to line up).
+        const hs = row.map(b => b.y1 - b.y0 + 1).sort((a, b) => a - b), hm = hs[hs.length >> 1];
+        const kept = row.filter(b => { const bh = b.y1 - b.y0 + 1; return bh >= 0.45 * hm && bh <= 1.6 * hm; });
+        const wide = kept.length === 1 && (kept[0].x1 - kept[0].x0 + 1) >= 1.5 * hm;
+        if (kept.length < 2 && !wide) continue;
+        row.forEach(b => used.add(b)); row.length = 0; row.push(...kept);
+        const bx = { x0: Math.min(...row.map(b => b.x0)), y0: Math.min(...row.map(b => b.y0)), x1: Math.max(...row.map(b => b.x1)), y1: Math.max(...row.map(b => b.y1)) };
+        const lh = bx.y1 - bx.y0 + 1;
+        // The row must sit where a label belongs (same rule as for OCR lines).
+        if (!plausibleLine(bar, { box: { x0: x0, y0: y0 }, pad: 0, sc: 1 }, bx)) continue;
+        // Draw only this row's blobs, black on white, letters scaled to ~36 px high.
+        const sc = Math.max(1, Math.min(6, 36 / lh)), pad = 16, m = Math.round(0.25 * lh);
+        const bx0 = Math.max(0, bx.x0 - m), by0 = Math.max(0, bx.y0 - m), bx1 = Math.min(cw - 1, bx.x1 + m), by1 = Math.min(ch - 1, bx.y1 + m);
+        const ids = new Set(row.map(b => b.id));
+        const W = Math.round((bx1 - bx0 + 1) * sc) + 2 * pad, H = Math.round((by1 - by0 + 1) * sc) + 2 * pad;
+        const data = new Uint8ClampedArray(W * H * 4).fill(255);
+        // Scale up with bilinear interpolation of the 0/1 mask, cut at 0.5, so letter edges come out smooth
+        // rather than blocky (OCR reads smooth edges better).
+        const ink = (xx, yy) => (xx < bx0 || yy < by0 || xx > bx1 || yy > by1) ? 0 : ids.has(lab[yy * cw + xx]) ? 1 : 0;
+        for (let y = 0; y < H - 2 * pad; y++) for (let x = 0; x < W - 2 * pad; x++) {
+          const fx = bx0 + (x + 0.5) / sc - 0.5, fy = by0 + (y + 0.5) / sc - 0.5, xi = Math.floor(fx), yi = Math.floor(fy), ax = fx - xi, ay = fy - yi;
+          const v = (ink(xi, yi) * (1 - ax) + ink(xi + 1, yi) * ax) * (1 - ay) + (ink(xi, yi + 1) * (1 - ax) + ink(xi + 1, yi + 1) * ax) * ay;
+          if (v >= 0.5) { const di = ((y + pad) * W + x + pad) * 4; data[di] = data[di + 1] = data[di + 2] = 0; }
+        }
+        const bb = { x0: x0 + bx0, y0: y0 + by0, x1: x0 + bx1, y1: y0 + by1 };
+        // The same row found at another threshold: keep the first.
+        if (out.some(o => { const ix = Math.min(o.box.x1, bb.x1) - Math.max(o.box.x0, bb.x0), iy = Math.min(o.box.y1, bb.y1) - Math.max(o.box.y0, bb.y0);
+          return ix > 0 && iy > 0 && ix * iy > 0.7 * Math.max((o.box.x1 - o.box.x0) * (o.box.y1 - o.box.y0), (bb.x1 - bb.x0) * (bb.y1 - bb.y0)); })) continue;
+        out.push({ name: 'line' + (dir === (bar.bright ? 1 : -1) ? '/same' : '/opposite') + '@' + (x0 + bx0) + ',' + (y0 + by0), width: W, height: H, data,
+          box: { x0: x0 + bx0, y0: y0 + by0, x1: x0 + bx1, y1: y0 + by1 }, sc, pad, psm: 7, rowLen: row.length });
+      }
+    }
+    // Rows with more letters first (labels like "100 nm" have 4+).
+    out.sort((a, b) => b.rowLen - a.rowLen);
+    const lines = out.slice(0, 8);
+    // Second look at the best rows: shadowed ("embossed") lettering is found by its shadow, which only gives
+    // pieces of letters. Re-threshold the original pixels in a box around the row, widened by a few letter
+    // heights, keeping the pixels clearly brighter (or darker) than that box's median.
+    const extra = [];
+    for (const c of lines.slice(0, 4)) {
+      const lh = c.box.y1 - c.box.y0 + 1;
+      const bx0 = Math.max(0, Math.round(c.box.x0 - 2 * lh)), bx1 = Math.min(w - 1, Math.round(c.box.x1 + 2 * lh));
+      const by0 = Math.max(0, Math.round(c.box.y0 - 0.15 * lh)), by1 = Math.min(h - 1, Math.round(c.box.y1 + 0.15 * lh));
+      const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1, v = [];
+      for (let y = by0; y <= by1; y++) for (let x = bx0; x <= bx1; x++) if (!(x >= bar.x0 && x <= bar.x1 && y >= bar.y0 && y <= bar.y1)) v.push(g[y * w + x]);
+      if (v.length < 50) continue;
+      v.sort((a, b) => a - b);
+      const med = v[v.length >> 1], p2 = v[Math.floor(0.02 * v.length)], p98 = v[Math.floor(0.98 * v.length)];
+      for (const [kind, ink] of [['bright', q => q > med + 0.5 * (p98 - med) && p98 - med > 12], ['dark', q => q < med - 0.5 * (med - p2) && med - p2 > 12]]) {
+        const sc = Math.max(1, Math.min(6, 36 / lh)), pad = 16;
+        const W = Math.round(bw * sc) + 2 * pad, H = Math.round(bh * sc) + 2 * pad, data = new Uint8ClampedArray(W * H * 4).fill(255);
+        let n = 0;
+        const px = (xx, yy) => g[Math.min(h - 1, Math.max(0, yy)) * w + Math.min(w - 1, Math.max(0, xx))];
+        for (let y = 0; y < H - 2 * pad; y++) for (let x = 0; x < W - 2 * pad; x++) {
+          const fx = bx0 + (x + 0.5) / sc - 0.5, fy = by0 + (y + 0.5) / sc - 0.5, xi = Math.floor(fx), yi = Math.floor(fy), ax = fx - xi, ay = fy - yi;
+          if (Math.round(fx) >= bar.x0 && Math.round(fx) <= bar.x1 && Math.round(fy) >= bar.y0 && Math.round(fy) <= bar.y1) continue;
+          const q = (px(xi, yi) * (1 - ax) + px(xi + 1, yi) * ax) * (1 - ay) + (px(xi, yi + 1) * (1 - ax) + px(xi + 1, yi + 1) * ax) * ay;
+          if (ink(q)) { const di = ((y + pad) * W + x + pad) * 4; data[di] = data[di + 1] = data[di + 2] = 0; n++; }
+        }
+        const f = n / ((W - 2 * pad) * (H - 2 * pad));
+        if (f < 0.02 || f > 0.5) continue;
+        extra.push({ name: 'line/' + kind + '@' + bx0 + ',' + by0, width: W, height: H, data, box: { x0: bx0, y0: by0, x1: bx1, y1: by1 }, sc, pad, psm: 7, rowLen: c.rowLen });
+      }
+    }
+    return lines.concat(extra);
+  }
+
   // Scale-bar values are almost always 1, 2, 2.5, 3 or 5 times a power of ten.
   function roundValue(v) {
     const m = v / Math.pow(10, Math.floor(Math.log10(v)));
@@ -165,7 +316,7 @@
     // where "nm" should be. Read those as nm (flagged as guessed).
     t = t.replace(/(\d{1,4})[.,]{1,2}0[1Il7)\]|]{2,}/g, '$1 nm?');
     t = t.replace(/[|]/g, ' ');
-    const re = /(?:^|[^0-9A-Za-z])([0-9SOoIlZU]{1,4}(?:[.,][0-9Oo]{1,2})?)\s*(nm\?|nm|n\s?m|rn|rm|nrn|riin|run|nn|mm|m|µm|μm|um|pm|å)(?![a-z])/i;
+    const re = /(?:^|[^0-9A-Za-z])([0-9SOoIlZU]{1,4}(?:[.,][0-9Oo]{1,2})?)\s*(nm\?|nm|n\s?m|rn|rm|nrn|riin|run|nn|ni|am|hm|hr|hn|nr|mm|m|µm|μm|um|pm|å)(?![a-z])/i;
     const m = t.match(re);
     if (!m) return null;
     const rawNum = m[1];
@@ -173,7 +324,7 @@
     let unit = m[2].toLowerCase().replace(/\s/g, ''), guessed = num !== rawNum;
     if (unit === 'μm') unit = 'µm';
     const fontFix = unit === 'nm?';
-    if (['nm?', 'rn', 'rm', 'nrn', 'riin', 'run', 'nn', 'mm', 'm'].includes(unit)) { unit = 'nm'; guessed = true; }
+    if (['nm?', 'rn', 'rm', 'nrn', 'riin', 'run', 'nn', 'ni', 'am', 'hm', 'hr', 'hn', 'nr', 'mm', 'm'].includes(unit)) { unit = 'nm'; guessed = true; }
     const value = parseFloat(num.replace(',', '.'));
     if (!(value > 0)) return null;
     if (!/\d/.test(rawNum) && !roundValue(value)) return null;  // all-letter guesses only if they give a round number
@@ -220,7 +371,7 @@
     return best;
   }
 
-  const api = { findBar, labelCrops, parseLabel, roundValue, plausibleLine, pickLabel };
+  const api = { findBar, labelCrops, labelLines, parseLabel, roundValue, plausibleLine, pickLabel };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TallygrainScalebar = api;
 })(typeof self !== 'undefined' ? self : this);
