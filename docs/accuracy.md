@@ -1,5 +1,33 @@
 # Accuracy against images with a known answer (2026-11-19)
 
+## Update 2026-12-21: lattice-fringe mode for HRTEM (threshold method)
+
+**Why:** in high-resolution TEM a crystalline particle is a patch of stripes (its atomic planes), not one dark blob. A brightness threshold cuts each particle into its stripes, so sizes came out as a stripe width instead of a particle width.
+
+**What changed** (`js/fringes.js`, and `fringeSegment` in `js/analysis.js`):
+1. **Is it HRTEM?** Look through overlapping 64 px windows. Evenly spaced planes give one sharp spot in a window's Fourier transform, and the spot stays put from window to window. In graphitic carbon, porous silica and speckle it wanders, so those are ignored. Auto switches on when at least 3% of windows show such crystals and the crystals are darker than what surrounds them.
+2. **Blur by the right amount:** about 1.6 × the measured stripe spacing (5 to 10 px), which erases the stripes but keeps the particle. Then find spots darker than the support, as in textured-support mode.
+3. **Use the stripes as a second opinion:** dark spots inside one crystal are joined, and a crystal that is no darker than the carbon is added as a particle.
+
+There is a new **Lattice fringes: Auto / On / Off** switch. Detection strength works as in textured-support mode.
+
+| Test | Before | After |
+|---|---|---|
+| Real HRTEM, Pt on carbon (ArdaGen `Pt_carbon2`, 178 hand-drawn boxes) | 459 measured, 5 correct, mean 15 px | **86 measured, 79 correct (92%)**, mean 80 px (boxes: 84 px); finds 44% of the labelled particles |
+| Simulated Au HRTEM, 48 images used while building (seeds 1 and 2) | F1 0.00 | **F1 0.90**, typical diameter error about 3% |
+| Simulated Au HRTEM, 24 new images (seed 3, scored only after the method was fixed) | F1 0.00 | **F1 0.88**, typical diameter error 3.4%; per-image D50 typically within 4.6%, worst 37% |
+| Commercial Au TEM, all 20 images | | **unchanged** |
+| App samples, all 5 | | **unchanged** |
+| ArdaGen catalysts, all 33 images, F1 | 0.031 | 0.035 (only `Pt_carbon2` changes) |
+| EMPS test split, 99 images, F1 | 0.104 | 0.106 |
+
+**Caveats:**
+- **Only one real HRTEM image is scored in Auto, and the method was developed while looking at it**, so 92% is optimistic. Its boxes give a width, not a true outline.
+- The simulated images follow the physics of weak, thin specimens (`bench/prep_hrtem.py`). Real images also have thicker particles, tilt, drift and contamination.
+- A second real image (`PtC2`, 106 boxes) has hardly any visible fringes, so Auto leaves it alone.
+- The worst D50 errors are images with few or faint particles, where a patch of carbon speckle is counted or a particle is missed. Check the outlines.
+- Bright crystals (dark-field STEM) are left to the other modes, because there the stripes often belong to the support.
+
 ## Update 2026-11-30: textured-support mode (threshold method)
 
 **Why:** the first outside tester sent a bright-field TEM image of Pt particles (about 1 to 3 nm) on amorphous carbon. Threshold mode outlined the carbon grain itself: 6,502 regions, 877 "clusters", D50 0.8 nm. The carbon's grain is as dark as the particles pixel by pixel, so no single threshold can separate them.

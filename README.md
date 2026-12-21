@@ -55,7 +55,8 @@ On the synthetic pattern it measures within about 2% of the true mean. Results o
 ## Known limits
 
 - Touching particles are split by watershed, but bright overlapping multilayers and densely packed grains (e.g. sintered cathodes) still fail.
-- Background flattening handles slow brightness gradients. For particles on a grainy support such as amorphous carbon, threshold mode switches to a local-contrast method automatically (Textured support: Auto). It works when particles are a few times larger than the grain; high-resolution images with lattice fringes still fail.
+- Background flattening handles slow brightness gradients. For particles on a grainy support such as amorphous carbon, threshold mode switches to a local-contrast method automatically (Textured support: Auto). It works when particles are a few times larger than the grain.
+- High-resolution (HRTEM) images with lattice fringes switch to a fringe mode automatically (Lattice fringes: Auto). It needs particles about 35 px wide or more and works on particles darker than their support. Overlapping particles are often flagged as clusters, faint particles can be missed, and on very faint images carbon speckle can be counted as small particles, so check the outlines.
 - Equivalent circular diameter suits near-spherical particles only. For rods, use max Feret (length) and min Feret (width).
 - Tested on four open-licence micrographs; touching particles are the dominant failure ([details](docs/test-results.md)).
 
@@ -66,6 +67,7 @@ index.html            the app
 about.html            landing page
 css/app.css           app styles
 js/analysis.js        segmentation + measurement (no DOM, runs in Node too)
+js/fringes.js         lattice-fringe finder for HRTEM images (no DOM)
 js/app.js             UI: loading, viewer, results, export, AI mode
 js/scalebar.js        scale-bar finder + label parser (no DOM)
 models/               ONNX segmentation model + model card
