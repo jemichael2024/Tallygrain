@@ -214,7 +214,7 @@
         if (!roundValue(c.value)) continue;
         const score = c.conf - (c.guessed ? 10 : 0);
         if (score < 20 && !c.fontFix) continue;  // low OCR confidence: below this, wrong readings outnumbered right ones in testing
-        if (!best || score > best.score) best = { ...c, score, where: r.crop.name };
+        if (!best || score > best.score) best = { ...c, score, where: r.crop.name, box: r.crop.box };
       }
     }
     return best;

@@ -540,22 +540,38 @@
         }
       }
     }
-    comps.forEach((c, k) => { const ha = hullArea(corners[k]); c.solidity = ha > 0 ? Math.min(1, c.area / ha) : 1; });
+    // The same hull gives the Feret (caliper) diameters: the longest and shortest width across the outline,
+    // which is what a hand measurement with a line tool approximates.
+    comps.forEach((c, k) => {
+      const hull = convexHull(corners[k]), ha = polyArea(hull), f = feret(hull);
+      c.solidity = ha > 0 ? Math.min(1, c.area / ha) : 1;
+      c.feretMax = f.max; c.feretMin = f.min;
+    });
 
     const excluded = o.excluded || [];
     const s = o.nmPerPx > 0 ? o.nmPerPx : 1;
     for (const c of comps) {
       c.dNm = 2 * Math.sqrt(c.area / Math.PI) * s;
       c.areaNm2 = c.area * s * s;
+      c.feretMaxNm = c.feretMax * s; c.feretMinNm = c.feretMin * s;
       if (c.area < (o.minArea || 1)) c.cls = 'small';
       else if (c.edge) c.cls = 'edge';
       else if (c.ar > (o.elongMax || 1.5) || (c.area >= SOLIDITY_MIN_AREA && c.solidity < (o.solidityMin || 0))) c.cls = 'cluster';
+    }
+    // Burned-in annotations (the scale bar and its label) sitting on the image: not particles.
+    for (const b of o.annotBoxes || []) {
+      for (const c of comps) {
+        const [x0, y0, x1, y1] = c.bbox;
+        const touches = x0 <= b.x1 && x1 >= b.x0 && y0 <= b.y1 && y1 >= b.y0;
+        const inside = x0 >= b.x0 && x1 <= b.x1 && y0 >= b.y0 && y1 <= b.y1;
+        if (c.cls !== 'small' && (b.whole ? touches : inside)) c.cls = 'annot';
+      }
     }
     for (const p of excluded) {
       const xi = Math.round(p.x), yi = Math.round(p.y);
       if (xi < 0 || yi < 0 || xi >= w || yi >= hEff) continue;
       const L = labels[yi * w + xi];
-      if (L && comps[L - 1].cls !== 'small') comps[L - 1].cls = 'manual';
+      if (L && comps[L - 1].cls !== 'small' && comps[L - 1].cls !== 'annot') comps[L - 1].cls = 'manual';
     }
 
     const t1 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
@@ -563,17 +579,41 @@
       textured, textureScore: tex ? tex.score : null, noise };
   }
 
-  // Convex hull area (Andrew's monotone chain + shoelace).
-  function hullArea(pts) {
-    if (pts.length < 3) return 0;
+  // Convex hull (Andrew's monotone chain), counter-clockwise, no repeated end point.
+  function convexHull(pts) {
+    if (pts.length < 3) return pts.slice();
     pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
     const lower = [], upper = [];
     for (const p of pts) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop(); lower.push(p); }
     for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop(); upper.push(p); }
-    const h = lower.slice(0, -1).concat(upper.slice(0, -1));
+    return lower.slice(0, -1).concat(upper.slice(0, -1));
+  }
+  function polyArea(h) {
+    if (h.length < 3) return 0;
     let s = 0; for (let i = 0; i < h.length; i++) { const a = h[i], b = h[(i + 1) % h.length]; s += a[0] * b[1] - b[0] * a[1]; }
     return Math.abs(s) / 2;
+  }
+  // Feret diameters of a convex polygon. Max: the largest distance between two vertices.
+  // Min: the narrowest caliper width, which always lies flush with one hull edge, so for each edge take
+  // the farthest vertex from that edge's line and keep the smallest of those widths.
+  function feret(h) {
+    const n = h.length;
+    if (n < 3) return { max: 0, min: 0 };
+    let max2 = 0;
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      const dx = h[i][0] - h[j][0], dy = h[i][1] - h[j][1], d = dx * dx + dy * dy;
+      if (d > max2) max2 = d;
+    }
+    let min = Infinity;
+    for (let i = 0; i < n; i++) {
+      const a = h[i], b = h[(i + 1) % n], ex = b[0] - a[0], ey = b[1] - a[1], len = Math.hypot(ex, ey);
+      if (!len) continue;
+      let far = 0;
+      for (const p of h) { const d = Math.abs(ex * (p[1] - a[1]) - ey * (p[0] - a[0])) / len; if (d > far) far = d; }
+      if (far < min) min = far;
+    }
+    return { max: Math.sqrt(max2), min: isFinite(min) ? min : 0 };
   }
 
   function percentile(sorted, p) {
@@ -582,9 +622,13 @@
     return sorted[lo] + (sorted[hi] - sorted[lo]) * (i - lo);
   }
 
-  function summarize(comps) {
+  // Size measures a report can be based on. Equivalent-circle d suits round particles and matches
+  // area-based methods; max Feret is closest to a hand line measurement across the longest axis.
+  const SIZE_KEYS = { eq: 'dNm', feretMax: 'feretMaxNm', feretMin: 'feretMinNm' };
+  function summarize(comps, measure) {
+    const key = SIZE_KEYS[measure] || 'dNm';
     const ok = comps.filter(c => c.cls === 'ok');
-    const d = ok.map(c => c.dNm).sort((a, b) => a - b), n = d.length;
+    const d = ok.map(c => c[key]).sort((a, b) => a - b), n = d.length;
     const mean = n ? d.reduce((a, b) => a + b, 0) / n : NaN;
     const sd = n > 1 ? Math.sqrt(d.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1)) : NaN;
     const count = k => comps.filter(c => c.cls === k).length;
@@ -641,7 +685,44 @@
     return { bright, confident, by: byShape ? 'shape' : 'skew', giantBright: gB.share, giantDark: gD.share, skew };
   }
 
-  const api = { analyze, summarize, percentile, otsu, autoBgCell, chooseModel, detectPolarity, textureScore, TEXTURE_CUTOFF };
+  /* Find a microscope info strip (the band of text under the image: magnification, kV, scale bar).
+     Such strips are drawn on a flat colour (black, white or grey), so most pixels in each strip row equal
+     the row's most common value, and the strip starts with a straight edge across the whole width.
+     Walk up from the bottom while rows stay flat in the same colour; the strip counts only if
+     (a) it is 1.5-35% of the height, (b) it contains some marks (text or a bar), and (c) the image rows
+     just above are mostly NOT that colour (so a black HAADF background is not mistaken for a strip).
+     Returns { rows, pct } (pct rounded up, ready for the "Ignore bottom" field) or null. */
+  function detectInfoStrip(rgba, w, h) {
+    if (w < 16 || h < 32) return null;
+    const g = toGray(rgba, w * h), TOL = 10;
+    const rowMode = y => {
+      const hist = new Int32Array(256);
+      for (let x = 0; x < w; x++) hist[g[y * w + x]]++;
+      let best = 0, m = 0;
+      for (let v = 0; v < 256; v++) { let c = 0; for (let k = Math.max(0, v - 4); k <= Math.min(255, v + 4); k++) c += hist[k]; if (c > best) { best = c; m = v; } }
+      return m;
+    };
+    const share = (y, m) => { let c = 0; for (let x = 0; x < w; x++) if (Math.abs(g[y * w + x] - m) <= TOL) c++; return c / w; };
+    // The strip colour: the mode of the bottom rows (skip the last 2 in case of a thin border).
+    const m = rowMode(h - 3);
+    const yMin = Math.floor(0.65 * h);
+    let top = h, marked = 0, flatRun = 0;
+    for (let y = h - 1; y >= yMin; y--) {
+      const f = share(y, m);
+      if (f >= 0.55) { top = y; flatRun = 0; if (f < 0.985) marked++; continue; }
+      // allow a short run of busy rows inside the strip (a line of text across most of the width)
+      if (++flatRun > Math.max(2, Math.round(0.01 * h))) break;
+    }
+    const rows = h - top;
+    if (rows < 0.015 * h || rows > 0.35 * h || marked < 2) return null;
+    // Rows above the strip must be image, not more of the same colour.
+    let above = 0, k = 0;
+    for (let y = top - 1; y >= Math.max(0, top - 6); y--, k++) above += share(y, m);
+    if (!k || above / k > 0.4) return null;
+    return { rows, pct: Math.min(40, Math.ceil(100 * rows / h + 0.3)), colour: m };
+  }
+
+  const api = { analyze, summarize, detectInfoStrip, SIZE_KEYS, percentile, otsu, autoBgCell, chooseModel, detectPolarity, textureScore, TEXTURE_CUTOFF };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TallygrainAnalysis = api;
 })(typeof window !== 'undefined' ? window : this);
