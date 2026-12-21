@@ -22,6 +22,12 @@
   let scaleFactor = 1;         // working px / original px
   let result = null, summary = null;
   let excluded = [];           // [{x,y}] in working-image px
+  let included = [];           // [{x,y}] clusters the user chose to keep
+  let edits = [];              // hand edits replayed on each run: {t:'add',pts} | {t:'split',a,b} | {t:'merge',a,b}
+  let history = [];            // undo stack of {excluded, included, edits}
+  let tool = 'exclude';        // 'exclude' | 'add' | 'split' | 'merge'
+  let drag = null;             // outline / cut line being drawn: {pts:[[x,y],...]}
+  let mergeFrom = null;        // first click of a merge: {x, y, id}
   let selected = 0;            // component id
   let zoom = 1, fitMode = true;
   let name = '';
@@ -29,6 +35,14 @@
   let bright = true;
   let method = 'threshold';     // 'threshold' or 'ai'
   let texture = 'auto';         // textured-support mode: 'auto', 'on' or 'off'
+  let sizeMeasure = 'eq';       // size the stats/histogram report: 'eq' (equivalent circle), 'feretMax', 'feretMin'
+  let annotBoxes = [];          // scale bar / label drawn on the image (not in an info strip): ignored as particles
+  const SIZE_NAMES = { eq: ['Equivalent diameter', 'mean d', 'd'], feretMax: ['Max Feret diameter', 'mean Feret max', 'Feret max'], feretMin: ['Min Feret diameter', 'mean Feret min', 'Feret min'] };
+  const SIZE_HINTS = {
+    eq: 'Diameter of a circle with the same area. Best for round particles.',
+    feretMax: 'Longest width across each particle, like a line drawn by hand along the long axis (ImageJ "Feret").',
+    feretMin: 'Shortest width across each particle. With Max Feret, gives length and width of rods.'
+  };
   let prob = null, probFor = null, modelBusy = false, modelMs = 0;
   // Two models: 'supported' (catalyst supports) and 'dispersed' (clean film). aiModel is 'auto' or one of them.
   const MODELS = { supported: 'models/tallygrain-unet.onnx', dispersed: 'models/tallygrain-unet-dispersed.onnx' };
@@ -68,17 +82,18 @@
     $('barNm').value = s.barNm; $('barPx').value = s.barPx; $('crop').value = s.crop;
     $('minArea').value = s.minArea; $('elong').value = s.elong; $('solid').value = s.solid != null ? s.solid : 0.85;
     setPolarity(s.bright !== false);
-    $('polAuto').textContent = '';
+    $('polAuto').textContent = ''; $('cropAuto').textContent = '';
     setMethod(s.method || 'threshold');
     setTexture(s.texture || 'auto');
     $('autoThr').checked = true; $('thr').disabled = true;
   }
 
   function afterLoad(label) {
-    scaleBox = null; scaleJob++; scaleMsg(''); $('scaleBusy').textContent = '';
+    scaleBox = null; annotBoxes = []; scaleJob++; scaleMsg(''); $('scaleBusy').textContent = '';
     srcData = sctx.getImageData(0, 0, src.width, src.height);
     view.width = src.width; view.height = src.height;
-    excluded = []; selected = 0; name = label; fitMode = true;
+    excluded = []; included = []; edits = []; history = []; drag = null; mergeFrom = null; updateEditUi();
+    selected = 0; name = label; fitMode = true;
     $('filename').textContent = label + '  ·  ' + Math.round(src.width / scaleFactor) + ' × ' + Math.round(src.height / scaleFactor) + ' px';
     applyZoom();
     run();
@@ -121,10 +136,14 @@
     img.onload = () => {
       truth = null; drawImage(img); URL.revokeObjectURL(url);
       $('sample').value = '';
+      const px = sctx.getImageData(0, 0, src.width, src.height).data;
+      // Microscope info strip under the image (text on a flat band): ignore just that band, or nothing.
+      const strip = A.detectInfoStrip(px, src.width, src.height), crop = strip ? strip.pct : 0;
       // Guess whether particles are bright or dark; the Bright/Dark buttons still override it.
-      const pol = A.detectPolarity(sctx.getImageData(0, 0, src.width, src.height).data, src.width, src.height, 8);
-      setSettings({ barNm: $('barNm').value, barPx: $('barPx').value, crop: 8, bright: pol.bright, minArea: 20, elong: 1.5, method });  // keep the chosen method
+      const pol = A.detectPolarity(px, src.width, src.height, crop);
+      setSettings({ barNm: $('barNm').value, barPx: $('barPx').value, crop, bright: pol.bright, minArea: 20, elong: 1.5, method });  // keep the chosen method
       $('polAuto').textContent = 'Auto-detected: ' + (pol.bright ? 'bright' : 'dark') + ' particles' + (pol.confident ? '.' : ' (unsure, check the outlines).') + ' Click to change.';
+      $('cropAuto').textContent = strip ? 'Info strip found: ignoring the bottom ' + crop + '% (darkened).' : 'No info strip found, so the whole image is used.';
       afterLoad(file.name);
       detectScale();
     };
@@ -156,8 +175,11 @@
     if (!srcData) return;
     const job = ++scaleJob, img = srcData, w = src.width, h = src.height;
     const bar = TallygrainScalebar.findBar(img.data, w, h);
-    scaleBox = bar ? { bar, img } : null; draw();
+    scaleBox = bar ? { bar, img } : null; annotBoxes = []; draw();
     if (!bar) { scaleMsg('No scale bar found. Enter the scale by hand.'); return; }
+    // A bar drawn on the image itself (no info strip) would otherwise be counted as a particle or cluster.
+    const m = Math.max(2, bar.thick);
+    annotBoxes = [{ x0: bar.x0 - m, y0: bar.y0 - m, x1: bar.x1 + m, y1: bar.y1 + m, whole: true }];
     const barPxOrig = bar.len / scaleFactor;
     $('scaleBusy').textContent = 'reading label…';
     let best = null;
@@ -176,6 +198,9 @@
     $('scaleBusy').textContent = '';
     $('barPx').value = +barPxOrig.toFixed(1);
     if (best) {
+      // Ignore marks that sit entirely inside the box where the label was read (the label's characters).
+      const c = best.box;
+      if (c) annotBoxes.push({ x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1, whole: false });
       $('barNm').value = +best.nm.toPrecision(6);
       scaleMsg('Read the scale bar as ' + best.value + ' ' + best.unit + ' = ' + barPxOrig.toFixed(1) + ' px' + (best.guessed ? ' (label partly guessed: "' + best.text + '")' : '') + '. Check the cyan outline and fix the fields if this is wrong.');
     } else {
@@ -268,9 +293,13 @@
       splitStrength: Math.max(0.3, Math.min(2, +$('splitStrength').value || 1)),
       prob: method === 'ai' ? prob : null,
       texture,
+      annotBoxes,
+      edits,
+      included,
       textureOpt: { kHi: Math.max(1.5, Math.min(8, +$('texSens').value || 3)) },
       excluded
     });
+    if (mergeFrom && !result.labels[Math.round(mergeFrom.y) * src.width + Math.round(mergeFrom.x)]) mergeFrom = null;
     if (method !== 'ai') {
       // Textured-support mode replaces the global threshold, so hide the controls that do not apply.
       $('globalThr').hidden = result.textured;
@@ -283,14 +312,15 @@
       if ($('autoThr').checked) { $('thr').value = result.autoThreshold; }
       $('thrVal').textContent = result.threshold;
     }
-    summary = A.summarize(result.comps);
+    summary = A.summarize(result.comps, sizeMeasure);
     $('manualCount').textContent = summary.manual;
+    updateEditUi();
     draw(); renderStats(); renderTable(); drawHist();
     status();
   }
 
   /* ---------- Rendering ---------- */
-  const COL = { ok: [242, 183, 56], cluster: [255, 106, 77], edge: [141, 151, 163], manual: [176, 92, 255], sel: [56, 209, 255] };
+  const COL = { added: [61, 220, 132], ok: [242, 183, 56], cluster: [255, 106, 77], edge: [141, 151, 163], manual: [176, 92, 255], sel: [56, 209, 255] };
   function draw() {
     const w = src.width, h = src.height;
     const out = vctx.createImageData(w, h), o = out.data, d = srcData.data;
@@ -300,10 +330,10 @@
       for (let y = 0; y < hE; y++) {
         for (let x = 0; x < w; x++) {
           const i = y * w + x, l = L[i]; if (!l) continue;
-          const c = comps[l - 1]; if (c.cls === 'small') continue;
-          const isSel = l === selected;
+          const c = comps[l - 1]; if (c.cls === 'small' || c.cls === 'annot') continue;
+          const isSel = l === selected || (mergeFrom && l === mergeFrom.id);
           const b = x === 0 || L[i - 1] !== l || x === w - 1 || L[i + 1] !== l || y === 0 || L[i - w] !== l || y === hE - 1 || L[i + w] !== l;
-          if (b) { const col = isSel ? COL.sel : COL[c.cls]; o[4 * i] = col[0]; o[4 * i + 1] = col[1]; o[4 * i + 2] = col[2]; }
+          if (b) { const col = isSel ? COL.sel : (c.cls === 'ok' && (c.edited || c.kept)) ? COL.added : COL[c.cls]; o[4 * i] = col[0]; o[4 * i + 1] = col[1]; o[4 * i + 2] = col[2]; }
           else if (isSel) { o[4 * i] = o[4 * i] * .6 + 56 * .4; o[4 * i + 1] = o[4 * i + 1] * .6 + 209 * .4; o[4 * i + 2] = o[4 * i + 2] * .6 + 255 * .4; }
         }
       }
@@ -315,13 +345,20 @@
       vctx.save(); vctx.strokeStyle = '#38d1ff'; vctx.lineWidth = Math.max(2, w / 400); vctx.setLineDash([6, 4]);
       vctx.strokeRect(b.x0 - m, b.y0 - m, b.len + 2 * m, b.thick + 2 * m); vctx.restore();
     }
+    if (drag && drag.pts.length > 1) {  // outline or cut line being drawn
+      vctx.save(); vctx.lineWidth = Math.max(1.5, 2 / zoom); vctx.strokeStyle = tool === 'split' ? '#ff6a4d' : '#3ddc84';
+      vctx.beginPath(); vctx.moveTo(drag.pts[0][0], drag.pts[0][1]);
+      for (const p of drag.pts) vctx.lineTo(p[0], p[1]);
+      if (tool === 'add') vctx.closePath();
+      vctx.stroke(); vctx.restore();
+    }
   }
 
   const fmt = (v, k = 1) => isFinite(v) ? v.toFixed(k) : '–';
   function renderStats() {
     const s = summary;
     const cells = [
-      [s.n, 'measured', true], [fmt(s.mean) + ' nm', 'mean d', true], [fmt(s.sd) + ' nm', 'std. dev.'],
+      [s.n, 'measured', true], [fmt(s.mean) + ' nm', SIZE_NAMES[sizeMeasure][1], true], [fmt(s.sd) + ' nm', 'std. dev.'],
       [fmt(s.d10), 'D10 (nm)'], [fmt(s.d50), 'D50 (nm)'], [fmt(s.d90), 'D90 (nm)'],
       [isFinite(s.cv) ? (100 * s.cv).toFixed(0) + '%' : '–', 'CV'], [s.clusters, 'clusters'], [s.edge, 'cut by edge']
     ];
@@ -331,8 +368,8 @@
   function renderTable() {
     const ok = result.comps.filter(c => c.cls === 'ok');
     const tb = $('table').tBodies[0];
-    tb.innerHTML = ok.map((c, k) => '<tr data-id="' + c.id + '"' + (c.id === selected ? ' class="sel"' : '') + '><td>' + (k + 1) + '</td><td>' + fmt(c.dNm) + '</td><td>' + fmt(c.areaNm2, 0) + '</td><td>' + fmt(c.ar, 2) + '</td></tr>').join('')
-      || '<tr><td colspan="4" style="text-align:left;color:var(--muted)">No particles measured. Check the threshold and polarity.</td></tr>';
+    tb.innerHTML = ok.map((c, k) => '<tr data-id="' + c.id + '"' + (c.id === selected ? ' class="sel"' : '') + '><td>' + (k + 1) + '</td><td>' + fmt(c.dNm) + '</td><td>' + fmt(c.feretMaxNm) + '</td><td>' + fmt(c.feretMinNm) + '</td><td>' + fmt(c.ar, 2) + '</td></tr>').join('')
+      || '<tr><td colspan="5" style="text-align:left;color:var(--muted)">No particles measured. Check the threshold and polarity.</td></tr>';
   }
 
   function cssVar(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
@@ -350,7 +387,7 @@
     const bins = Math.min(24, Math.max(6, Math.round(Math.sqrt(ds.length)))), bw = (hi - lo) / bins || 1;
     const cnt = new Array(bins).fill(0); ds.forEach(v => cnt[Math.min(bins - 1, Math.floor((v - lo) / bw))]++);
     const max = Math.max(...cnt), pl = 30, pr = 10, pt = target ? 30 : 8, pb = 24, iw = W - pl - pr, ih = H - pt - pb;
-    if (target) { g.font = '13px sans-serif'; g.fillText((name || 'image') + '  ·  n = ' + ds.length + '  ·  mean ' + fmt(summary.mean) + ' nm', pl, 18); g.font = '11px monospace'; }
+    if (target) { g.font = '13px sans-serif'; g.fillText((name || 'image') + '  ·  ' + SIZE_NAMES[sizeMeasure][0] + '  ·  n = ' + ds.length + '  ·  mean ' + fmt(summary.mean) + ' nm', pl, 18); g.font = '11px monospace'; }
     g.strokeStyle = line; g.lineWidth = 1;
     for (let k = 0; k <= 2; k++) {
       const y = pt + ih - ih * k / 2;
@@ -411,27 +448,92 @@
     return { x, y, c: l ? result.comps[l - 1] : null };
   }
 
-  const NAMES = { ok: 'measured', cluster: 'likely cluster, excluded', edge: 'cut by edge, excluded', manual: 'excluded by you', small: 'below min. area' };
+  const NAMES = { ok: 'measured', cluster: 'likely cluster, excluded', edge: 'cut by edge, excluded', manual: 'excluded by you', small: 'below min. area', annot: 'scale bar or label, ignored' };
   view.addEventListener('mousemove', ev => {
     const { c } = compAt(ev), tip = $('tip');
     if (!c) { tip.hidden = true; return; }
-    tip.textContent = 'd = ' + fmt(c.dNm) + ' nm · AR ' + fmt(c.ar, 2) + ' · solidity ' + fmt(c.solidity, 2) + ' · ' + NAMES[c.cls];
+    tip.textContent = 'd = ' + fmt(c.dNm) + ' nm · Feret ' + fmt(c.feretMaxNm) + ' × ' + fmt(c.feretMinNm) + ' nm · AR ' + fmt(c.ar, 2) + ' · solidity ' + fmt(c.solidity, 2) + ' · ' + NAMES[c.cls] + (c.edited ? ', ' + { added: 'drawn', split: 'split', merged: 'merged' }[c.edited] + ' by you' : c.kept ? ', kept by you' : '');
     tip.style.left = (ev.clientX + 14) + 'px'; tip.style.top = (ev.clientY + 14) + 'px'; tip.hidden = false;
   });
   view.addEventListener('mouseleave', () => { $('tip').hidden = true; });
-  view.addEventListener('click', ev => {
-    const { x, y, c } = compAt(ev); if (!c || c.cls === 'small') return;
-    if (c.cls === 'manual') {
-      const [x0, y0, x1, y1] = c.bbox;
-      excluded = excluded.filter(p => {
-        const xi = Math.round(p.x), yi = Math.round(p.y);
-        return !(xi >= x0 && xi <= x1 && yi >= y0 && yi <= y1 && result.labels[yi * src.width + xi] === c.id);
-      });
-    } else if (c.cls === 'ok') {
-      excluded.push({ x, y });
-    } else return;
-    run();
+  /* ---------- Hand edits ---------- */
+  const TOOL_HINTS = {
+    exclude: 'Exclude: click a measured particle to drop it, click again to bring it back. Click an orange cluster to count it as one particle.',
+    add: 'Draw: drag around a particle the detection missed (or drew badly). Your outline replaces whatever was there.',
+    split: 'Split: drag a line across touching particles to cut them apart. Each side is then measured on its own.',
+    merge: 'Merge: click one piece of an over-split particle, then the other piece. They are measured as one particle.'
+  };
+  function setTool(t) {
+    tool = t; drag = null; mergeFrom = null;
+    $('tool').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === t)));
+    view.className = view.className.replace(/\btool-\w+/g, '').trim() + ' tool-' + t;
+    $('toolHint').textContent = TOOL_HINTS[t];
+    if (result) draw();
+  }
+  function updateEditUi() {
+    const n = k => edits.filter(e => e.t === k).length;
+    $('editCount').textContent = 'Your edits: ' + n('add') + ' drawn, ' + n('split') + ' cuts, ' + n('merge') + ' merges, ' + included.length + ' clusters kept.';
+    $('undoEdit').disabled = !history.length;
+  }
+  function remember() { history.push({ excluded: excluded.slice(), included: included.slice(), edits: edits.slice() }); if (history.length > 200) history.shift(); }
+  function undo() {
+    const h = history.pop(); if (!h) return;
+    excluded = h.excluded; included = h.included; edits = h.edits; mergeFrom = null; drag = null; run();
+  }
+  // Remove the points in `list` that fall on region c (to undo an exclude / include by clicking again).
+  const offRegion = (list, c) => list.filter(p => {
+    const xi = Math.round(p.x), yi = Math.round(p.y);
+    return !(yi >= 0 && yi < result.hEff && xi >= 0 && xi < src.width && result.labels[yi * src.width + xi] === c.id);
   });
+  view.addEventListener('click', ev => {
+    if (tool === 'exclude') {
+      const { x, y, c } = compAt(ev); if (!c || c.cls === 'small' || c.cls === 'annot') return;
+      if (c.cls === 'manual') { remember(); excluded = offRegion(excluded, c); }
+      else if (c.cls === 'ok' && c.kept) { remember(); included = offRegion(included, c); }
+      else if (c.cls === 'ok') { remember(); excluded.push({ x, y }); }
+      else if (c.cls === 'cluster') { remember(); included.push({ x, y }); }
+      else return;
+      run();
+    } else if (tool === 'merge') {
+      const { x, y, c } = compAt(ev);
+      if (!c || c.cls === 'small' || c.cls === 'annot') { mergeFrom = null; draw(); return; }
+      if (!mergeFrom) { mergeFrom = { x, y, id: c.id }; draw(); status('Merge: now click the other piece (Esc to cancel).'); return; }
+      if (c.id === mergeFrom.id) { mergeFrom = null; draw(); status(); return; }
+      remember(); edits.push({ t: 'merge', a: [mergeFrom.x, mergeFrom.y], b: [x, y] }); mergeFrom = null; run();
+    }
+  });
+  view.addEventListener('pointerdown', ev => {
+    if (!result || (tool !== 'add' && tool !== 'split') || ev.button !== 0) return;
+    const { x, y } = compAt(ev);
+    drag = { pts: [[x, y]] }; view.setPointerCapture(ev.pointerId); ev.preventDefault();
+  });
+  view.addEventListener('pointermove', ev => {
+    if (!drag) return;
+    const { x, y } = compAt(ev), last = drag.pts[drag.pts.length - 1];
+    if (tool === 'split') drag.pts = [drag.pts[0], [x, y]];
+    else if (Math.hypot(x - last[0], y - last[1]) >= 0.75) drag.pts.push([x, y]);
+    draw();
+  });
+  view.addEventListener('pointerup', () => {
+    if (!drag) return;
+    const P = drag.pts; drag = null;
+    let len = 0; for (let i = 1; i < P.length; i++) len += Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]);
+    if (tool === 'add' && P.length >= 3 && len >= 6) { remember(); edits.push({ t: 'add', pts: P }); run(); }
+    else if (tool === 'split' && len >= 3) { remember(); edits.push({ t: 'split', a: P[0], b: P[P.length - 1] }); run(); }
+    else draw();
+  });
+  view.addEventListener('pointercancel', () => { drag = null; draw(); });
+  $('tool').addEventListener('click', ev => { const b = ev.target.closest('button'); if (b) setTool(b.dataset.v); });
+  $('undoEdit').addEventListener('click', undo);
+  window.addEventListener('keydown', ev => {
+    if (ev.target.closest && ev.target.closest('input, select, textarea')) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') { ev.preventDefault(); undo(); return; }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const k = { e: 'exclude', d: 'add', s: 'split', m: 'merge' }[ev.key.toLowerCase()];
+    if (k) setTool(k);
+    else if (ev.key === 'Escape') { drag = null; mergeFrom = null; if (result) { draw(); status(); } }
+  });
+  setTool('exclude');
 
   /* ---------- Exports ---------- */
   function download(blob, fname) {
@@ -442,9 +544,9 @@
   $('exportCsv').addEventListener('click', () => {
     if (!result) return;
     const s = nmPerPx() * scaleFactor;
-    const rows = result.comps.filter(c => c.cls === 'ok').map((c, k) => [k + 1, c.dNm.toFixed(2), c.areaNm2.toFixed(1), c.ar.toFixed(3), (c.cx / scaleFactor).toFixed(1), (c.cy / scaleFactor).toFixed(1)].join(','));
-    const head = '# Tallygrain export, image: ' + name + ', scale: ' + s.toFixed(4) + ' nm/px, method: ' + (method === 'ai' ? 'AI model (' + (choice ? choice.pick : '') + (aiModel === 'auto' ? ', auto' : '') + ')' : 'threshold ' + result.threshold) + '\n# n=' + summary.n + ', mean=' + fmt(summary.mean, 2) + ' nm, sd=' + fmt(summary.sd, 2) + ' nm, D10=' + fmt(summary.d10, 2) + ', D50=' + fmt(summary.d50, 2) + ', D90=' + fmt(summary.d90, 2) + '\n';
-    download(new Blob([head + 'id,diameter_nm,area_nm2,aspect_ratio,x_px,y_px\n' + rows.join('\n') + '\n'], { type: 'text/csv' }), base() + '_particles.csv');
+    const rows = result.comps.filter(c => c.cls === 'ok').map((c, k) => [k + 1, c.dNm.toFixed(2), c.feretMaxNm.toFixed(2), c.feretMinNm.toFixed(2), c.areaNm2.toFixed(1), c.ar.toFixed(3), (c.cx / scaleFactor).toFixed(1), (c.cy / scaleFactor).toFixed(1)].join(','));
+    const head = '# Tallygrain export, image: ' + name + ', scale: ' + s.toFixed(4) + ' nm/px, method: ' + (method === 'ai' ? 'AI model (' + (choice ? choice.pick : '') + (aiModel === 'auto' ? ', auto' : '') + ')' : 'threshold ' + result.threshold) + '\n# summary statistics use: ' + SIZE_NAMES[sizeMeasure][0] + '\n# n=' + summary.n + ', mean=' + fmt(summary.mean, 2) + ' nm, sd=' + fmt(summary.sd, 2) + ' nm, D10=' + fmt(summary.d10, 2) + ', D50=' + fmt(summary.d50, 2) + ', D90=' + fmt(summary.d90, 2) + '\n';
+    download(new Blob([head + 'id,eq_diameter_nm,feret_max_nm,feret_min_nm,area_nm2,aspect_ratio,x_px,y_px\n' + rows.join('\n') + '\n'], { type: 'text/csv' }), base() + '_particles.csv');
   });
   $('exportPng').addEventListener('click', () => {
     if (!summary) return;
@@ -465,6 +567,17 @@
     texture = m;
     $('texture').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === m)));
   }
+  function setSizeMeasure(m) {
+    sizeMeasure = m;
+    $('sizeMeasure').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === m)));
+    $('histTitle').textContent = SIZE_NAMES[m][0];
+    $('sizeHint').textContent = SIZE_HINTS[m];
+  }
+  $('sizeMeasure').addEventListener('click', ev => {
+    const b = ev.target.closest('button'); if (!b) return; setSizeMeasure(b.dataset.v);
+    if (result) { summary = A.summarize(result.comps, sizeMeasure); renderStats(); drawHist(); }
+  });
+  setSizeMeasure('eq');
   $('texture').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setTexture(b.dataset.v); run(); });
   $('autoThr').addEventListener('change', () => { $('thr').disabled = $('autoThr').checked; run(); });
   $('thr').addEventListener('input', () => { $('thrVal').textContent = $('thr').value; schedule(); });
@@ -472,7 +585,10 @@
   $('showOverlay').addEventListener('change', draw);
   $('flatten').addEventListener('change', () => { $('bgCell').disabled = !$('flatten').checked; run(); });
   $('split').addEventListener('change', () => { $('splitStrength').disabled = !$('split').checked; run(); });
-  $('clearManual').addEventListener('click', () => { excluded = []; run(); });
+  $('clearManual').addEventListener('click', () => {
+    if (!excluded.length && !included.length && !edits.length) return;
+    remember(); excluded = []; included = []; edits = []; mergeFrom = null; run();
+  });
   $('zoomIn').addEventListener('click', () => setZoom(zoom * 1.25));
   $('zoomOut').addEventListener('click', () => setZoom(zoom / 1.25));
   $('zoomFit').addEventListener('click', () => { fitMode = true; applyZoom(); });

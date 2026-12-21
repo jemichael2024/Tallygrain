@@ -110,13 +110,19 @@
         <div class="field"><label for="solid">Cluster below solidity</label><input id="solid" type="number" min="0" max="1" step="0.01" value="0.85"></div>
         <div class="field"><label for="crop">Ignore bottom (%)</label><input id="crop" type="number" min="0" max="40" step="1" value="0"></div>
       </div>
+      <p class="hint" id="cropAuto"></p>
     </section>
 
     <section class="group">
-      <h2>Edits</h2>
-      <p class="hint">Click a particle in the image to exclude it, click again to bring it back.</p>
+      <h2>Fix by hand</h2>
+      <p class="hint" id="toolHint"></p>
       <div class="readout"><span>Excluded by hand</span><b id="manualCount">0</b></div>
-      <button class="btn small" id="clearManual" type="button">Clear exclusions</button>
+      <p class="hint" id="editCount"></p>
+      <div class="row-between">
+        <button class="btn small" id="undoEdit" type="button" disabled>Undo</button>
+        <button class="btn small" id="clearManual" type="button">Clear all edits</button>
+      </div>
+      <p class="hint">Edits are kept when you change settings. Keys: E exclude, D draw, S split, M merge, Ctrl/⌘+Z undo, Esc cancel.</p>
     </section>
   </aside>
 
@@ -127,6 +133,13 @@
         <span><i class="sw cluster"></i>Cluster</span>
         <span><i class="sw edge"></i>Edge</span>
         <span><i class="sw manual"></i>Excluded</span>
+        <span><i class="sw added"></i>Your edits</span>
+      </div>
+      <div class="seg four tools" role="radiogroup" id="tool" aria-label="Edit tool">
+        <button type="button" role="radio" aria-checked="true" data-v="exclude" title="Click a particle to exclude or include it (E)">Exclude</button>
+        <button type="button" role="radio" aria-checked="false" data-v="add" title="Drag around a missed particle to add it (D)">Draw</button>
+        <button type="button" role="radio" aria-checked="false" data-v="split" title="Drag a line across touching particles to cut them apart (S)">Split</button>
+        <button type="button" role="radio" aria-checked="false" data-v="merge" title="Click two pieces of one particle to join them (M)">Merge</button>
       </div>
       <div class="zoom">
         <label class="check"><input type="checkbox" id="showOverlay" checked> Outlines</label>
@@ -145,17 +158,25 @@
   <aside class="results" aria-label="Results">
     <section class="group">
       <h2>Size distribution</h2>
+      <div class="field"><label for="sizeMeasure">Report size as</label>
+        <div class="seg three" role="radiogroup" id="sizeMeasure">
+          <button type="button" role="radio" aria-checked="true" data-v="eq">Circle d</button>
+          <button type="button" role="radio" aria-checked="false" data-v="feretMax">Max Feret</button>
+          <button type="button" role="radio" aria-checked="false" data-v="feretMin">Min Feret</button>
+        </div>
+        <p class="hint" id="sizeHint"></p>
+      </div>
       <div class="stats" id="stats"></div>
     </section>
     <section class="group">
-      <div class="row-between"><h2>Equivalent diameter</h2><span class="hint mono" id="binInfo"></span></div>
+      <div class="row-between"><h2 id="histTitle">Equivalent diameter</h2><span class="hint mono" id="binInfo"></span></div>
       <canvas id="hist" height="170"></canvas>
     </section>
     <section class="group grow">
       <h2>Particles</h2>
       <div class="table-wrap">
         <table id="table">
-          <thead><tr><th>#</th><th>d (nm)</th><th>Area (nm²)</th><th>AR</th></tr></thead>
+          <thead><tr><th>#</th><th>d (nm)</th><th title="Longest caliper width">Feret max</th><th title="Shortest caliper width">Feret min</th><th>AR</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>

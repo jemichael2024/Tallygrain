@@ -23,7 +23,11 @@ Opening `index.html` straight from disk also works for your own uploads, but the
 
 Two detection methods: **Threshold** (default; best on clean TEM/SEM with dispersed particles) and **AI model** (a small U-Net run in the browser with ONNX Runtime Web; best on STEM images of particles on catalyst supports). See [docs/accuracy.md](docs/accuracy.md) for when each wins.
 
-The app has a settings sidebar (scale, polarity, threshold, filters), a zoomable viewer with hover read-outs (click a particle to exclude it), and a results panel with summary stats, histogram, a per-particle table, and CSV/PNG export. `about.html` is the original landing page.
+The app has a settings sidebar (scale, polarity, threshold, filters), a zoomable viewer with hover read-outs and hand-correction tools, and a results panel with summary stats, histogram, a per-particle table, and CSV/PNG export. `about.html` is the original landing page.
+
+**Fixing results by hand.** The tool bar above the image has four tools. *Exclude* (E): click a particle to drop it, or click an orange cluster to count it as one particle. *Draw* (D): drag around a particle that was missed or outlined badly. *Split* (S): drag a line across touching particles. *Merge* (M): click two pieces of an over-split particle. Ctrl/⌘+Z undoes. Edits are replayed on every re-analysis, so they survive setting changes, and the particles you touched are outlined in green.
+
+**Info strips.** When you open an image, Tallygrain looks for a microscope info strip (a flat band of text under the image) and ignores only that band. Without one the whole image is used, and a scale bar drawn on the image is not counted as a particle.
 
 ## How the prototype measures
 
@@ -42,13 +46,15 @@ $$
 
 where $A$ is the region area in pixels and $s$ is the scale in nm/px (scale bar length in nm divided by its length in px).
 
+Each particle also gets its **Feret diameters** from the convex hull of its outline: the longest width (max Feret, closest to a hand measurement along the long axis) and the narrowest width (min Feret). The results panel can base the statistics on any of the three; the CSV always has all three.
+
 On the synthetic pattern it measures within about 2% of the true mean. Results on real SEM/STEM images are in [docs/test-results.md](docs/test-results.md), and accuracy against images with a known answer is in [docs/accuracy.md](docs/accuracy.md) (within a few percent on clean commercial gold NP images; fails on catalyst supports).
 
 ## Known limits
 
 - Touching particles are split by watershed, but bright overlapping multilayers and densely packed grains (e.g. sintered cathodes) still fail.
 - Background flattening handles slow brightness gradients. For particles on a grainy support such as amorphous carbon, threshold mode switches to a local-contrast method automatically (Textured support: Auto). It works when particles are a few times larger than the grain; high-resolution images with lattice fringes still fail.
-- Equivalent circular diameter suits near-spherical particles only. Rods and plates need length and width.
+- Equivalent circular diameter suits near-spherical particles only. For rods, use max Feret (length) and min Feret (width).
 - Tested on four open-licence micrographs; touching particles are the dominant failure ([details](docs/test-results.md)).
 
 ## Layout
