@@ -47,7 +47,7 @@
   // Two models: 'supported' (catalyst supports) and 'dispersed' (clean film). aiModel is 'auto' or one of them.
   const MODELS = { supported: 'models/tallygrain-unet.onnx', dispersed: 'models/tallygrain-unet-dispersed.onnx' };
   const sessions = {}; let aiModel = 'auto', probs = {}, choice = null;
-  let scaleBox = null, ocrWorker = null, scaleJob = 0;
+  let scaleBox = null, ocrWorker = null, ocrPsm = '11', scaleJob = 0;
   // Batch: every opened image is kept with its own settings and hand edits, so several images of one
   // sample can be combined into one distribution. Samples are shown on their own and are not part of it.
   let images = [];              // [{ name, img (ImageData), sf, settings, excluded, included, edits, history, bar, annotBoxes, msgs, probs, particles, scaled }]
@@ -292,6 +292,7 @@
     const base = new URL('vendor/tesseract/', location.href).href;
     ocrWorker = await Tesseract.createWorker('eng', 1, { workerPath: base + 'worker.min.js', corePath: base, langPath: base + 'lang', gzip: true, cacheMethod: 'none' });
     await ocrWorker.setParameters({ tessedit_pageseg_mode: '11' });  // sparse text
+    ocrPsm = '11';
     return ocrWorker;
   }
   function cropCanvas(c) {
@@ -313,7 +314,11 @@
     let best = null;
     try {
       const worker = await ensureOcr(), results = [];
-      for (const c of TallygrainScalebar.labelCrops(img.data, w, h, bar)) {
+      // Tight letter-row crops first (read as one line of text), then the wider boxes around the bar.
+      const crops = TallygrainScalebar.labelLines(img.data, w, h, bar).concat(TallygrainScalebar.labelCrops(img.data, w, h, bar));
+      for (const c of crops) {
+        const psm = c.psm === 7 ? '7' : '11';
+        if (psm !== ocrPsm) { await worker.setParameters({ tessedit_pageseg_mode: psm }); ocrPsm = psm; }
         const r = (await worker.recognize(cropCanvas(c), {}, { text: true, blocks: true })).data;
         if (job !== scaleJob) return;  // a newer image was opened
         const lines = []; for (const bl of r.blocks || []) for (const pa of bl.paragraphs) for (const ln of pa.lines) lines.push({ text: ln.text, bbox: ln.bbox, confidence: ln.confidence });

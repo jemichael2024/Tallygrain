@@ -54,6 +54,25 @@ It fills both fields only when it reads a label. That label must be a round valu
 - Ruler-style bars, like the TESCAN tick ruler, are only found when their outline happens to look solid. Text in very small fonts often can't be read.
 - Reading takes about 1 to 10 s per image. The OCR engine (about 15 MB) downloads on first use and runs locally.
 
+## Update 2026-12-21: better label reading on grainy images
+
+Labels drawn over a grainy support (PSDI gold) used to fail: binarising a whole box around the bar turned the grain into "ink" and OCR read garbage. The reader now first looks for the label's letters themselves. It keeps pixels that stand out from the local background (the bar itself is left out of that background), groups them into letter-sized blobs, and chains the blobs into a row next to the bar. Only that row is drawn, at a fixed letter height, and read as one line of text. The old wide boxes are still tried afterwards. OCR misreads of "nm" as "am", "hr" or "ni" are also accepted, flagged as guessed.
+
+Same 68-image test set as below, rebuilt and re-run on 2026-12-21:
+
+| Test set | Images | Before (re-run) | After | Filled wrongly |
+|---|---|---|---|---|
+| Commercial Au TEM | 20 | 14 | 14 | 0 |
+| PSDI gold TEM (grainy) | 24 | 11 | **21** | 0 |
+| NanoAnalyzer, with a bar | 10 | 9 | **10** | 0 |
+| App samples with a bar | 2 | 1 | 1 | 0 |
+| **All with a bar** | **56** | **35 (63%)** | **46 (82%)** | **0** |
+| No scale bar | 9 | 9 left alone | 9 left alone | 0 |
+
+The re-run baseline is 35, not the 37 reported in November. The test images were rebuilt from the sources, so small resampling differences change a few OCR results. Total OCR time for the set fell from 95 s to 77 s, because a good tight-row reading lets the reader stop early.
+
+**Still missed:** the six commercial-gold images whose white "100.0nm" lettering has a dark drop shadow (OCR gets "100.0hr" or "190.0nm" at low confidence, below the cut-off), the JEOL sample, and three PSDI images. The same caveat applies as before: the blob and row rules were tuned on these images.
+
 ## Update 2026-11-20 (later): two-model AI mode
 
 AI mode now has two models and picks one per image (**Auto**, the default). You can also force one by hand:
