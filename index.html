@@ -57,15 +57,16 @@
           <button type="button" role="radio" aria-checked="true" data-v="threshold">Threshold</button>
           <button type="button" role="radio" aria-checked="false" data-v="ai">AI model</button>
         </div>
-        <p class="hint" id="aiNote" hidden>Runs on your computer; images are not uploaded. Downloads about 16 MB of models the first time.</p>
+        <p class="hint" id="aiNote" hidden>Runs on your computer; images are not uploaded. Downloads 8 to 24 MB of models the first time.</p>
       </div>
       <div class="field" id="aiModelField" hidden><label for="aiModel">Model</label>
-        <div class="seg three" role="radiogroup" id="aiModel">
+        <div class="seg four" role="radiogroup" id="aiModel">
           <button type="button" role="radio" aria-checked="true" data-v="auto">Auto</button>
           <button type="button" role="radio" aria-checked="false" data-v="supported">Supported</button>
           <button type="button" role="radio" aria-checked="false" data-v="dispersed">Dispersed</button>
+          <button type="button" role="radio" aria-checked="false" data-v="carbon">Carbon</button>
         </div>
-        <p class="hint">Supported: particles on a textured catalyst support. Dispersed: separate particles on a clean film, such as gold TEM. Auto runs both and picks one per image.</p>
+        <p class="hint">Supported: bright particles on a textured catalyst support (STEM). Dispersed: separate particles on a clean film, such as gold TEM. Carbon: dark particles on grainy carbon, such as Pt/C in bright-field TEM. Auto picks one per image.</p>
         <p class="hint mono" id="aiPick"></p>
       </div>
       <div class="thr-only">

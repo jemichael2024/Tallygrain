@@ -1,5 +1,33 @@
 # Accuracy against images with a known answer (2026-11-19)
 
+## Update 2026-12-21: AI model for dark particles on carbon
+
+**Why:** in bright-field TEM of metal on carbon, AI mode drew blobs around whole patches of support. Only 4 of the 26 images the "supported" model was trained on show dark particles on a grainy support; most are bright particles in STEM.
+
+**What changed:**
+- A third model, **Carbon**, trained on 78 real Pd/C images with expert outlines (nNPipe, Zenodo 7024893, CC BY 4.0), the ArdaGen training images turned so particles are dark, and 400 synthetic images of particles on carbon (`model/synth_carbon.py`).
+- **Auto** uses it when the particles are dark and the image is grainy (texture score above 0.2, the same cut-off threshold mode already used). All other images go through the same two models as before.
+- With this model, a particle is kept only if its predicted centre reaches 0.95 certainty. This removes many specks of carbon grain.
+
+F1 at IoU ≥ 0.5, Auto setting, before and after:
+
+| Test set | Before | **After** | Precision | Recall | Median size error of matches |
+|---|---|---|---|---|---|
+| Pd/C bright-field TEM, 18 held-out images (new) | 0.229 | **0.669** | 0.17 → 0.59 | 0.34 → 0.78 | 13.6% → 7.3% |
+| NanoAnalyzer, 20 images | 0.436 | **0.524** | 0.36 → 0.43 | 0.56 → 0.67 | 15.8% → 7.9% |
+| ArdaGen catalysts, 7 held-out | 0.492 | **0.567** | 0.61 → 0.66 | 0.41 → 0.50 | 9.3% → 8.4% |
+| EMPS, 99 images | 0.282 | **0.354** | 0.20 → 0.25 | 0.50 → 0.61 | 8.6% → 6.9% |
+| Commercial Au TEM, 20 images | | unchanged (none is grainy enough to switch) | | | |
+
+On the first tester's Pt/C image (no known answer, not in this repository) AI mode went from 83 measured particles and 94 clusters to 161 measured and 18 clusters. D50 went from 3.1 to 2.1 nm (equivalent circle; longest dimension 2.5 nm). Threshold mode gives 2.4 nm (3.0 nm) on the same image. The two hand measurements we have (2.4 and 4.2 nm, longest dimension) are too few to say which is closer.
+
+**Caveats:**
+- The Pd/C test images come from the same study as the training images, so 0.669 is the optimistic number. NanoAnalyzer is the fairer one, because nothing from that source was used in training.
+- The 0.95 cut-off was chosen on Pd/C training images, but the test scores were visible at the same time, and two training runs were compared on these test sets. Expect slightly lower scores on new images.
+- About 4 in 10 detections are still not labelled particles. Some are real particles the experts left out (they skipped irregular clumps), and some are carbon grain. Check the outlines.
+- **HRTEM with lattice fringes:** AI Auto also picks Carbon there. On 11 real gold images where fringes are detected (Zenodo 8201849, 132 single particles) Carbon finds 42 and is right 95% of the time, but Threshold's lattice-fringe mode finds 118 (93% right). On the 6 held-out Pd/C images where fringes are detected it is the other way round: Carbon F1 0.64, fringe mode 0.55. So the app keeps Carbon and suggests comparing with Threshold. The gold images include the ones used to build fringe mode.
+- PtC2 still scores 0.08 recall in Auto, because the bright/dark guess is wrong for that image. Choosing **Carbon** by hand gives precision 0.86, recall 0.34.
+
 ## Update 2026-12-21: lattice-fringe mode for HRTEM (threshold method)
 
 **Why:** in high-resolution TEM a crystalline particle is a patch of stripes (its atomic planes), not one dark blob. A brightness threshold cuts each particle into its stripes, so sizes came out as a stripe width instead of a particle width.

@@ -634,7 +634,27 @@
     }
   }
 
-  // Two-model AI mode: decide per image between the "supported" model (particles on textured catalyst
+  // The carbon model marks some carbon grain as particles, but with less certainty. Keep only particles whose
+  // predicted core peaks at CARBON_MIN_CORE or higher (chosen on training images, see docs/accuracy.md).
+  const CARBON_MIN_CORE = 0.95;
+  function dropUnsure(labels, nLab, core, n, minCore) {
+    const peak = new Float32Array(nLab + 1);
+    for (let i = 0; i < n; i++) if (core[i] > peak[labels[i]]) peak[labels[i]] = core[i];
+    const id = new Int32Array(nLab + 1); let kept = 0;
+    for (let l = 1; l <= nLab; l++) if (peak[l] >= minCore) id[l] = ++kept;
+    for (let i = 0; i < n; i++) labels[i] = id[labels[i]];
+    return kept;
+  }
+
+  // AI mode, first question: dark particles on a grainy support (bright-field Pt/C and the like) go to the
+  // "carbon" model. Uses the same texture cut-off that switches threshold mode to its textured method.
+  function needsCarbonModel(rgba, w, h, bright, cropPct) {
+    if (bright) return false;
+    const hEff = Math.max(1, Math.floor(h * (1 - Math.max(0, Math.min(40, cropPct || 0)) / 100)));
+    return textureScore(toGray(rgba, w * h), w, hEff).score > TEXTURE_CUTOFF;
+  }
+
+  // Everything else: decide per image between the "supported" model (particles on textured catalyst
   // supports) and the "dispersed" model (separate particles on a clean film, e.g. bright-field gold TEM).
   // Pick "dispersed" when it finds no more particle centres than the supported model AND the background
   // (where the supported model sees no particle) has little fine texture. Thresholds were chosen on the
@@ -669,7 +689,7 @@
    * rgba: Uint8ClampedArray (w*h*4). Options:
    *  nmPerPx, bright (bool), minArea (px), elongMax, solidityMin, cropPct (bottom strip ignored),
    *  threshold (0-255, or null for Otsu), flatten (bool), bgCell (px, background cell size; auto if 0),
-   *  prob ({fg, core} Float32Arrays from the segmentation model; replaces thresholding), split (bool), splitStrength (~0.5-1.5, higher splits less),
+   *  prob ({fg, core} Float32Arrays from the segmentation model; replaces thresholding), minCore (0-1: drop AI particles whose core probability peaks lower), split (bool), splitStrength (~0.5-1.5, higher splits less),
    *  texture ('auto' | 'on' | 'off': textured-support mode, auto switches on above TEXTURE_CUTOFF), textureOpt ({ kHi, kLo, smooth, edgeSmooth, bgSigma, edgeFrac, maxGrow, growFloor }),
    *  fringes ('auto' | 'on' | 'off': lattice-fringe mode for HRTEM; auto needs dark particles, texture 'auto' and enough fringes),
    *  excluded: [{x,y}] points the user clicked to exclude.
@@ -729,6 +749,10 @@
     if (o.split && !fringe) {
       const ws = watershedSplit(mask, cc.labels, cc.n, w, h, hEff, o.splitStrength || 1, (o.prob && o.prob.core) || texSeeds);
       labels = ws.labels; nLab = ws.n; splitCount = ws.n - cc.n;
+    }
+    if (o.prob && o.minCore) {
+      if (labels === cc.labels) labels = Int32Array.from(labels);
+      nLab = dropUnsure(labels, nLab, o.prob.core, nEff, o.minCore);
     }
     // 2b) Textured mode: grow the outlines out to where each particle fades into the support.
     if (textured) {
@@ -951,7 +975,7 @@
     return { rows, pct: Math.min(40, Math.ceil(100 * rows / h + 0.3)), colour: m };
   }
 
-  const api = { analyze, summarize, detectInfoStrip, SIZE_KEYS, percentile, otsu, autoBgCell, chooseModel, detectPolarity, detectFringes, textureScore, TEXTURE_CUTOFF };
+  const api = { analyze, summarize, detectInfoStrip, SIZE_KEYS, percentile, otsu, autoBgCell, chooseModel, needsCarbonModel, CARBON_MIN_CORE, detectPolarity, detectFringes, textureScore, TEXTURE_CUTOFF };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TallygrainAnalysis = api;
 })(typeof window !== 'undefined' ? window : this);
