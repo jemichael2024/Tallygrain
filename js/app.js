@@ -35,6 +35,7 @@
   let bright = true;
   let method = 'threshold';     // 'threshold' or 'ai'
   let texture = 'auto';         // textured-support mode: 'auto', 'on' or 'off'
+  let fringes = 'auto';         // lattice-fringe (HRTEM) mode: 'auto', 'on' or 'off'
   let sizeMeasure = 'eq';       // size the stats/histogram report: 'eq' (equivalent circle), 'feretMax', 'feretMin'
   let annotBoxes = [];          // scale bar / label drawn on the image (not in an info strip): ignored as particles
   const SIZE_NAMES = { eq: ['Equivalent diameter', 'mean d', 'd'], feretMax: ['Max Feret diameter', 'mean Feret max', 'Feret max'], feretMin: ['Min Feret diameter', 'mean Feret min', 'Feret min'] };
@@ -90,7 +91,7 @@
     setPolarity(s.bright !== false);
     $('polAuto').textContent = ''; $('cropAuto').textContent = '';
     setMethod(s.method || 'threshold');
-    setTexture(s.texture || 'auto');
+    setTexture(s.texture || 'auto'); setFringes(s.fringes || 'auto');
     $('autoThr').checked = true; $('thr').disabled = true;
   }
 
@@ -193,7 +194,7 @@
   const SETTING_IDS = ['barNm', 'barPx', 'crop', 'minArea', 'elong', 'solid', 'thr', 'bgCell', 'splitStrength', 'texSens'];
   const CHECK_IDS = ['autoThr', 'flatten', 'split'];
   function getSettings() {
-    const o = { bright, method, texture, aiModel };
+    const o = { bright, method, texture, fringes, aiModel };
     for (const id of SETTING_IDS) o[id] = $(id).value;
     for (const id of CHECK_IDS) o[id] = $(id).checked;
     return o;
@@ -203,7 +204,7 @@
     for (const id of CHECK_IDS) $(id).checked = o[id];
     $('thr').disabled = $('autoThr').checked; $('thrVal').textContent = $('thr').value;
     $('bgCell').disabled = !$('flatten').checked; $('splitStrength').disabled = !$('split').checked;
-    setPolarity(o.bright); setMethod(o.method); setTexture(o.texture);
+    setPolarity(o.bright); setMethod(o.method); setTexture(o.texture); setFringes(o.fringes || 'auto');
     if (o.aiModel !== aiModel) setAiModel(o.aiModel);
   }
   // Copy what is on screen into the current batch entry.
@@ -426,6 +427,7 @@
       splitStrength: Math.max(0.3, Math.min(2, +$('splitStrength').value || 1)),
       prob: method === 'ai' ? prob : null,
       texture,
+      fringes,
       annotBoxes,
       edits,
       included,
@@ -434,10 +436,15 @@
     });
     if (mergeFrom && !result.labels[Math.round(mergeFrom.y) * src.width + Math.round(mergeFrom.x)]) mergeFrom = null;
     if (method !== 'ai') {
-      // Textured-support mode replaces the global threshold, so hide the controls that do not apply.
-      $('globalThr').hidden = result.textured;
-      $('texSensRow').hidden = !result.textured;
-      $('texInfo').textContent = result.textured
+      // Textured-support and fringe modes replace the global threshold, so hide the controls that do not apply.
+      const fr = result.fringes;
+      $('globalThr').hidden = result.textured || !!fr;
+      $('texSensRow').hidden = !result.textured && !fr;
+      $('fringeInfo').textContent = fr
+        ? (fringes === 'auto' ? 'Lattice fringes detected, so ' : '') + 'stripes are blurred away (' + fmt(fr.smooth / scaleFactor, 1) + ' px) and particles are found by contrast, with the stripe patterns used to join and rescue crystals.'
+          + (fr.spacing ? ' Typical fringe spacing: ' + (isFinite(s) ? fmt(fr.spacing * s, 3) + ' nm.' : fmt(fr.spacing / scaleFactor, 1) + ' px.') : ' No clear fringes found.')
+        : 'For high-resolution images where the atomic planes show as stripes inside each particle.' + (fringes === 'auto' && !bright && texture === 'auto' ? ' None found here; if you can see stripes, choose On.' : '');
+      $('texInfo').textContent = fr ? 'Not used: lattice-fringe mode is on.' : result.textured
         ? (texture === 'auto' ? 'Grainy support detected (texture score ' + fmt(result.textureScore, 2) + '), so ' : '') + 'particles are found by contrast against the support around them. Raise the strength to drop faint spots, lower it to catch fainter particles.'
         : (texture === 'auto' && result.textureScore != null ? 'Support looks clean (texture score ' + fmt(result.textureScore, 2) + ', switches on above ' + A.TEXTURE_CUTOFF + '), so one threshold is used.' : 'One threshold is used for the whole image.');
     }
@@ -553,7 +560,7 @@
       Math.round(src.width / scaleFactor) + '×' + Math.round(src.height / scaleFactor) + ' px',
       (isFinite(s) ? (s * scaleFactor).toFixed(3) + ' nm/px' : 'no scale'),
       ...(method === 'ai' ? ['AI model: ' + (choice ? choice.pick : '') + (aiModel === 'auto' ? ' (auto)' : '') + ' (' + fmt(modelMs / 1000, 1) + ' s)'] : [
-      ...(result.textured ? ['textured support (score ' + fmt(result.textureScore, 2) + ', strength ' + fmt(+$('texSens').value || 3, 2) + ' × grain)'] : [
+      ...(result.fringes ? ['lattice fringes (strength ' + fmt(+$('texSens').value || 3, 2) + ' × grain)'] : result.textured ? ['textured support (score ' + fmt(result.textureScore, 2) + ', strength ' + fmt(+$('texSens').value || 3, 2) + ' × grain)'] : [
       ($('flatten').checked ? 'flattened (' + Math.round((+$('bgCell').value || A.autoBgCell(src.width, result.hEff) / scaleFactor)) + ' px cells)' : 'no flattening'),
       'threshold ' + result.threshold + ($('autoThr').checked ? ' (Otsu)' : ' (manual)')])]),
       result.comps.length + ' regions' + (result.splitCount ? ' (' + result.splitCount + ' from splits)' : ''),
@@ -720,6 +727,10 @@
     texture = m;
     $('texture').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === m)));
   }
+  function setFringes(m) {
+    fringes = m;
+    $('fringes').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === m)));
+  }
   function setSizeMeasure(m) {
     sizeMeasure = m;
     $('sizeMeasure').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === m)));
@@ -731,6 +742,7 @@
     if (result) { refreshSummary(); renderStats(); drawHist(); renderBatch(); }
   });
   setSizeMeasure('eq');
+  $('fringes').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setFringes(b.dataset.v); run(); });
   $('texture').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setTexture(b.dataset.v); run(); });
   $('autoThr').addEventListener('change', () => { $('thr').disabled = $('autoThr').checked; run(); });
   $('thr').addEventListener('input', () => { $('thrVal').textContent = $('thr').value; schedule(); });

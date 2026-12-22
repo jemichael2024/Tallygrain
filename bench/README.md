@@ -18,4 +18,8 @@ python3 bench/prep_aunp.py /tmp/aunp /tmp/bench_au && node bench/eval_aunp.js /t
 
 AI model: `python3 model/predict.py unet.pt <bench dir> <prob dir>`, then add `--prob <prob dir>` to any eval script (`--only Cu3,Pd3,Pd_silica3,PtC2,PtCo1,PtW5,Ru2` restricts the catalyst set to the held-out images). EMPS: `python3 bench/prep_emps.py <emps repo> /tmp/bench_emps && node bench/eval_emps.js /tmp/bench_emps --flatten`.
 
+HRTEM lattice fringes (simulated images, made locally): `python3 bench/prep_hrtem.py /tmp/bench_hrtem 24 3 && node bench/eval_hrtem.js /tmp/bench_hrtem --each`. The last number is the random seed; seeds 1 and 2 were used while building the method, seed 3 was not. Add `--fringes off` for the result without fringe mode.
+
+Real HRTEM with outlines (Au and CdSe, [Zenodo 8201849](https://zenodo.org/records/8201849), CC0, about 0.7 GB per zip): download and unzip `2022_10_25_5nm_Au_nanoparticles_on_UTC.zip` and `2023_01_23_5nm_CdSe_nanoparticles_on_UTC.zip` into one folder, then `python3 bench/prep_hrtem_real.py FOLDER /tmp/bench_hr_au _Au_ && node bench/eval_hrtem.js /tmp/bench_hr_au --only even --each` (`_CdSe_` for the other set).
+
 Drop `--flatten` to reproduce the earlier numbers. Results and interpretation: [docs/accuracy.md](../docs/accuracy.md).

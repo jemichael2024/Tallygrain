@@ -2,6 +2,7 @@
    Pure functions, no DOM. Works in the browser (window.TallygrainAnalysis) and in Node (module.exports). */
 (function (root) {
   'use strict';
+  const Fringes = typeof module !== 'undefined' && module.exports ? require('./fringes.js') : root.TallygrainFringes;
 
   // Below this many pixels, pixelation makes solidity too noisy to judge shape.
   const SOLIDITY_MIN_AREA = 100;
@@ -225,6 +226,103 @@
       if (ok) { acc.push(qi); seeds[qi] = 1; }
     }
     return { mask, resid: r, noise, seeds };
+  }
+
+  // Share of its convex hull that region `id` fills, plus its aspect ratio (box = [x0, y0, x1, y1], inclusive).
+  function outlineShape(lab, w, id, box) {
+    const [x0, y0, x1, y1] = box, bw = x1 - x0 + 1, bh = y1 - y0 + 1, one = new Int32Array(bw * bh), pts = [];
+    for (let y = 0; y < bh; y++) {
+      let a = -1, b = -1;
+      for (let x = 0; x < bw; x++) if (lab[(y0 + y) * w + x0 + x] === id) { one[y * bw + x] = 1; if (a < 0) a = x; b = x; }
+      if (a >= 0) pts.push([a, y], [b + 1, y], [a, y + 1], [b + 1, y + 1]);
+    }
+    if (!pts.length) return { solidity: 0, ar: Infinity };
+    const c = measure(one, 1, bw, bh)[0];
+    return { solidity: c.area / polyArea(convexHull(pts)), ar: c.ar };
+  }
+
+  /* Lattice-fringe (HRTEM) mode. Two independent views of each particle are combined:
+       dark spots: blur the image just enough to erase the stripes, then find spots darker than the support
+                   around them (texturedMask). Sees every particle that is dark enough, striped or not.
+       crystals:   patches where one stripe pattern is present (js/fringes.js). Sees crystals even when they
+                   are no darker than the carbon.
+     Dark spots are the main view, because their edge is the particle's edge; stripes can run a little past
+     it (delocalisation) or cover only part of a particle. Crystals then do two jobs:
+       join:   dark spots lying inside one crystal are pieces of the same particle;
+       rescue: a crystal that dark spots mostly miss becomes a particle of its own. */
+  const CRYSTAL_SOLIDITY = 0.88;
+  function fringeSegment(gray, w, hEff, bright, tex, found, o) {
+    const n = w * hEff, to = Object.assign({}, o.textureOpt || {});
+    const compact = (one, bw, bh) => { const s = outlineShape(one, bw, 1, [0, 0, bw - 1, bh - 1]); return s.ar < 2 && s.solidity > CRYSTAL_SOLIDITY; };
+    const fr = found.patches.length ? Fringes.fringeLabels(gray, w, hEff, found, { blur: boxBlurGauss, label: labelComponents, compact }) : { labels: new Int32Array(n), n: 0, spacings: [] };
+    const spacing = fr.n ? median(fr.spacings.slice(1)) : null;   // px
+    // Blur that hides the stripes: about 1.6 x their spacing (5 to 10 px).
+    to.smooth = Math.max(5, Math.min(10, 1.6 * (spacing || 5))); to.edgeSmooth = 0.6 * to.smooth;
+    const tm = texturedMask(gray, w, hEff, bright, tex, to), cc = labelComponents(tm.mask, w, hEff);
+    let dark = cc.labels, nD = cc.n;
+    if (o.split) { const ws = watershedSplit(tm.mask, cc.labels, cc.n, w, hEff, hEff, o.splitStrength || 1, tm.seeds); dark = ws.labels; nD = ws.n; }
+    growToEdge(dark, nD, tm.resid, tm.noise, w, hEff, to.edgeFrac || 0.2, to.maxGrow || 3, to.growFloor || 1);
+
+    const nF = fr.n, aD = new Int32Array(nD + 1), aF = new Int32Array(nF + 1), cover = new Int32Array(nF + 1), ov = new Map();
+    for (let i = 0; i < n; i++) {
+      const d = dark[i], f = fr.labels[i]; if (d) aD[d]++; if (f) aF[f]++;
+      if (d && f) { cover[f]++; const k = f * (nD + 1) + d; ov.set(k, (ov.get(k) || 0) + 1); }
+    }
+    // Spots narrower than about four blur widths cannot be told from carbon speckle at this blur.
+    const minArea = Math.PI * (2 * to.smooth) ** 2, owner = new Int32Array(nD + 1);  // owner: crystal a dark spot lies inside
+    for (const [k, v] of ov) { const f = Math.floor(k / (nD + 1)), d = k % (nD + 1); if (v > 0.6 * aD[d]) owner[d] = f; }
+    const idD = new Int32Array(nD + 1), idF = new Int32Array(nF + 1), rescued = new Uint8Array(nF + 1);
+    // A dark spot with no stripes to back it up has to stand out more (one grain unit).
+    const peak = new Float32Array(nD + 1), kPlain = (to.kHi || 3) + 1;
+    for (let i = 0; i < n; i++) { const d = dark[i]; if (d && tm.resid[i] > peak[d]) peak[d] = tm.resid[i]; }
+    let id = 0;
+    for (let f = 1; f <= nF; f++) if (cover[f] < 0.5 * aF[f]) { rescued[f] = 1; idF[f] = ++id; }
+    for (let d = 1; d <= nD; d++) {
+      if (!aD[d]) continue;
+      const f = owner[d];
+      if (f) idD[d] = idF[f] || (idF[f] = ++id);
+      else if (aD[d] >= minArea && peak[d] >= kPlain * tm.noise) idD[d] = ++id;
+    }
+    // Pixels: dark spots first; a crystal's own pixels fill in around the spots it owns.
+    const labels = new Int32Array(n);
+    for (let i = 0; i < n; i++) labels[i] = idD[dark[i]] || idF[fr.labels[i]];
+    // Stripes that leak past the edge of a dark particle leave a crescent next to it, not a particle: drop it.
+    const drop = new Uint8Array(id + 1), comps = measure(labels, id, w, hEff);
+    for (let f = 1; f <= nF; f++) if (rescued[f]) {
+      const c = comps[idF[f] - 1], s = c.area ? outlineShape(labels, w, c.id, c.bbox) : null;
+      if (!s || s.ar >= 2 || s.solidity <= CRYSTAL_SOLIDITY) drop[c.id] = 1;
+    }
+    for (const c of comps) if (c.area < minArea) drop[c.id] = 1;   // leftovers of joined or overlapping crystals
+    // Close the gaps in the numbering while dropping.
+    const renum = new Int32Array(id + 1); let kept = 0;
+    for (let k = 1; k <= id; k++) if (!drop[k]) renum[k] = ++kept;
+    for (let i = 0; i < n; i++) labels[i] = renum[labels[i]];
+    id = kept;
+    fillHoles(labels, id, w, hEff);
+    return { labels, n: id, noise: tm.noise, spacing, smooth: to.smooth };
+  }
+  // Is this a bright-field HRTEM image, with crystals showing lattice fringes? The search takes about a second
+  // on a large image, so the answer is kept for as long as the image is.
+  const fringeCache = new WeakMap();
+  function detectFringes(rgba, w, h, cropPct, gray) {
+    const hEff = Math.max(1, Math.floor(h * (1 - Math.max(0, Math.min(40, cropPct || 0)) / 100))), hit = fringeCache.get(rgba);
+    if (hit && hit.hEff === hEff && hit.w === w) return hit;
+    const g = gray || toGray(rgba, w * h), found = Fringes.findPatches(g, w, hEff);
+    const res = { found, score: found.score, hEff, w, hrtem: Fringes.enough(found) && Fringes.patchesDarker(boxBlurGauss(g.subarray(0, w * hEff), w, hEff, 8), w, hEff, found) };
+    fringeCache.set(rgba, res);
+    return res;
+  }
+
+  // Background pockets enclosed by a single region become part of it.
+  function fillHoles(labels, nLab, w, h) {
+    const n = w * h, off = new Uint8Array(n); for (let i = 0; i < n; i++) off[i] = labels[i] ? 0 : 1;
+    const bg = labelComponents(off, w, h), ring = new Int32Array(bg.n + 1);   // 0 unseen, id, or -1 = open / several
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, b = bg.labels[i]; if (!b || ring[b] === -1) continue;
+      if (!x || !y || x === w - 1 || y === h - 1) { ring[b] = -1; continue; }
+      for (const q of [i - 1, i + 1, i - w, i + w]) if (labels[q]) { if (!ring[b]) ring[b] = labels[q]; else if (ring[b] !== labels[q]) { ring[b] = -1; break; } }
+    }
+    for (let i = 0; i < n; i++) { const b = bg.labels[i]; if (b && ring[b] > 0) labels[i] = ring[b]; }
   }
 
   // Otsu's method: threshold that maximises between-class variance.
@@ -573,6 +671,7 @@
    *  threshold (0-255, or null for Otsu), flatten (bool), bgCell (px, background cell size; auto if 0),
    *  prob ({fg, core} Float32Arrays from the segmentation model; replaces thresholding), split (bool), splitStrength (~0.5-1.5, higher splits less),
    *  texture ('auto' | 'on' | 'off': textured-support mode, auto switches on above TEXTURE_CUTOFF), textureOpt ({ kHi, kLo, smooth, edgeSmooth, bgSigma, edgeFrac, maxGrow, growFloor }),
+   *  fringes ('auto' | 'on' | 'off': lattice-fringe mode for HRTEM; auto needs dark particles, texture 'auto' and enough fringes),
    *  excluded: [{x,y}] points the user clicked to exclude.
    */
   function analyze(rgba, w, h, o) {
@@ -583,7 +682,7 @@
     const nEff = w * hEff;
     const bright = o.bright !== false;
     const mask = new Uint8Array(n);
-    let fg = 0, autoThr = null, thr = null, tex = null, textured = false, noise = null, texSeeds = null, texResid = null;
+    let fg = 0, autoThr = null, thr = null, tex = null, textured = false, noise = null, texSeeds = null, texResid = null, fringe = null, fringeScore = null;
     if (o.prob) {
       // AI mode: the segmentation model's particle probability replaces blur + flatten + threshold.
       for (let i = 0; i < nEff; i++) mask[i] = o.prob.fg[i] > 0.5 ? 1 : 0;
@@ -592,9 +691,22 @@
     } else {
       const gray = toGray(rgba, n);
       const mode = o.texture || 'auto';
-      if (mode !== 'off') tex = textureScore(gray, w, hEff);
-      textured = mode === 'on' || (mode === 'auto' && tex.score > TEXTURE_CUTOFF);
-      if (textured) {
+      const fm = o.fringes || 'auto';
+      let useFringes = fm === 'on', found = null;
+      if (fm === 'on' || (fm === 'auto' && mode === 'auto' && !bright)) {
+        const d = detectFringes(rgba, w, h, crop, gray);
+        found = d.found; fringeScore = d.score; useFringes = useFringes || d.hrtem;
+      }
+      if (mode !== 'off' || useFringes) tex = textureScore(gray, w, hEff);
+      textured = !useFringes && (mode === 'on' || (mode === 'auto' && tex.score > TEXTURE_CUTOFF));
+      if (useFringes) {
+        // Keep the last result: hand edits and size filters re-run analyze() but do not change it.
+        const entry = detectFringes(rgba, w, h, crop, gray), key = JSON.stringify([bright, !!o.split, o.splitStrength || 1, o.textureOpt || {}]);
+        if (entry.key !== key) { entry.segment = fringeSegment(gray.subarray(0, nEff), w, hEff, bright, tex, found, o); entry.key = key; }
+        fringe = entry.segment;
+        noise = fringe.noise;
+        for (let i = 0; i < nEff; i++) { mask[i] = fringe.labels[i] ? 1 : 0; fg += mask[i]; }
+      } else if (textured) {
         const tm = texturedMask(gray, w, hEff, bright, tex, o.textureOpt || {});
         mask.set(tm.mask); noise = tm.noise; texSeeds = tm.seeds; texResid = tm.resid;
         for (let i = 0; i < nEff; i++) fg += mask[i];
@@ -608,11 +720,13 @@
     }
 
     // 1) Connected components of the mask, 8-connectivity.
-    const cc = labelComponents(mask, w, hEff);
+    //    (Fringe mode has already separated and labelled its particles.)
+    const cc = fringe ? { labels: new Int32Array(n), n: fringe.n } : labelComponents(mask, w, hEff);
+    if (fringe) cc.labels.set(fringe.labels);
     let labels = cc.labels, nLab = cc.n;
     // 2) Optionally split touching particles with a distance-transform watershed.
     let splitCount = 0;
-    if (o.split) {
+    if (o.split && !fringe) {
       const ws = watershedSplit(mask, cc.labels, cc.n, w, h, hEff, o.splitStrength || 1, (o.prob && o.prob.core) || texSeeds);
       labels = ws.labels; nLab = ws.n; splitCount = ws.n - cc.n;
     }
@@ -687,7 +801,8 @@
 
     const t1 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
     return { labels, comps, threshold: thr, autoThreshold: autoThr, hEff, splitCount, foreground: fg / nEff, ms: t1 - t0,
-      textured, textureScore: tex ? tex.score : null, noise };
+      textured, textureScore: tex ? tex.score : null, noise,
+      fringes: fringe ? { spacing: fringe.spacing, smooth: fringe.smooth } : null, fringeScore };
   }
 
   // Convex hull (Andrew's monotone chain), counter-clockwise, no repeated end point.
@@ -758,10 +873,13 @@
      of the brightness histogram: the background is the big peak and the particles form the long tail,
      so a tail towards bright (positive skew) means bright particles.
      The 0.6 cut-off was picked on the bench test sets (see docs/accuracy.md), so treat it as tuned.
+     HRTEM images with lattice fringes skip all this: their stripes swamp both cues, and the fringe check has
+     already asked whether the crystals are darker than the support around them.
      Returns { bright, confident, by, giantBright, giantDark, skew }. */
   function detectPolarity(rgba, w, h, cropPct) {
     const crop = Math.max(0, Math.min(40, cropPct || 0));
     const hEff = Math.max(1, Math.floor(h * (1 - crop / 100)));
+    if (detectFringes(rgba, w, h, cropPct).hrtem) return { bright: false, confident: true, by: 'fringes' };
     // Work on a copy at most ~512 px wide: polarity does not need full resolution.
     const f = Math.max(1, Math.ceil(Math.max(w, hEff) / 512)), sw = Math.max(1, Math.floor(w / f)), sh = Math.max(1, Math.floor(hEff / f));
     const small = new Float32Array(sw * sh);
@@ -833,7 +951,7 @@
     return { rows, pct: Math.min(40, Math.ceil(100 * rows / h + 0.3)), colour: m };
   }
 
-  const api = { analyze, summarize, detectInfoStrip, SIZE_KEYS, percentile, otsu, autoBgCell, chooseModel, detectPolarity, textureScore, TEXTURE_CUTOFF };
+  const api = { analyze, summarize, detectInfoStrip, SIZE_KEYS, percentile, otsu, autoBgCell, chooseModel, detectPolarity, detectFringes, textureScore, TEXTURE_CUTOFF };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TallygrainAnalysis = api;
 })(typeof window !== 'undefined' ? window : this);
