@@ -44,8 +44,9 @@
     feretMin: 'Shortest width across each particle. With Max Feret, gives length and width of rods.'
   };
   let prob = null, probFor = null, modelBusy = false, modelMs = 0;
-  // Two models: 'supported' (catalyst supports) and 'dispersed' (clean film). aiModel is 'auto' or one of them.
-  const MODELS = { supported: 'models/tallygrain-unet.onnx', dispersed: 'models/tallygrain-unet-dispersed.onnx' };
+  // Three models: 'supported' (bright particles on catalyst supports), 'dispersed' (clean film) and 'carbon' (dark
+  // particles on grainy carbon). aiModel is 'auto' or one of them.
+  const MODELS = { supported: 'models/tallygrain-unet.onnx', dispersed: 'models/tallygrain-unet-dispersed.onnx', carbon: 'models/tallygrain-unet-carbon.onnx' };
   const sessions = {}; let aiModel = 'auto', probs = {}, choice = null;
   let scaleBox = null, ocrWorker = null, scaleJob = 0;
   // Batch: every opened image is kept with its own settings and hand edits, so several images of one
@@ -381,15 +382,23 @@
   // Run the model(s) the current setting needs on the current image, then pick the probability maps to use.
   async function modelProb() {
     if (probs.img !== srcData) probs = { img: srcData };
-    const need = aiModel === 'auto' ? ['supported', 'dispersed'] : [aiModel];
-    for (const name of need) if (!probs[name]) probs[name] = await computeProb(await ensureSession(name));
+    const store = probs;
+    const get = async name => {
+      if (!store[name]) store[name] = await computeProb(await ensureSession(name));
+      return store[name];
+    };
     if (aiModel === 'auto') {
-      choice = A.chooseModel(srcData.data, src.width, src.height, probs.supported, probs.dispersed);
+      if (A.needsCarbonModel(srcData.data, src.width, src.height, bright, +$('crop').value || 0)) {
+        choice = { pick: 'carbon' }; $('aiPick').textContent = 'Auto picked: carbon (dark particles on a grainy support)';
+        return get('carbon');
+      }
+      await get('supported'); await get('dispersed');
+      choice = A.chooseModel(srcData.data, src.width, src.height, store.supported, store.dispersed);
       $('aiPick').textContent = 'Auto picked: ' + choice.pick + ' (centre ratio ' + choice.ratio.toFixed(2) + ', texture ' + choice.texture.toFixed(2) + ')';
-      return probs[choice.pick];
+      return store[choice.pick];
     }
     choice = { pick: aiModel }; $('aiPick').textContent = '';
-    return probs[aiModel];
+    return get(aiModel);
   }
 
   function run() {
@@ -398,7 +407,7 @@
       if (!modelBusy) {
         modelBusy = true;
         const t0 = performance.now();
-        status('Running the AI model' + (aiModel === 'auto' ? 's' : '') + ' on ' + src.width + ' × ' + src.height + ' px… (first run downloads the model)');
+        status('Running the AI model on ' + src.width + ' × ' + src.height + ' px… (first run downloads the model)');
         modelProb().then(p => {
           prob = p; probFor = srcData; modelBusy = false; modelMs = performance.now() - t0; run();
         }).catch(e => { modelBusy = false; setMethod('threshold'); status('The AI model could not run: ' + e.message + '. Switched back to threshold.'); run(); });
@@ -410,6 +419,7 @@
     result = A.analyze(srcData.data, src.width, src.height, {
       nmPerPx: isFinite(s) ? s : 1,
       bright,
+      minCore: method === 'ai' && choice && choice.pick === 'carbon' ? A.CARBON_MIN_CORE : 0,
       minArea: Math.max(1, +$('minArea').value || 1) * scaleFactor * scaleFactor,
       elongMax: Math.max(1.05, +$('elong').value || 1.5),
       solidityMin: Math.max(0, Math.min(1, +$('solid').value || 0)),
@@ -707,6 +717,7 @@
   $('aiModel').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setAiModel(b.dataset.v); run(); });
   $('method').addEventListener('click', ev => { const b = ev.target.closest('button'); if (!b) return; setMethod(b.dataset.v); run(); });
   function setPolarity(isBright) {
+    if (isBright !== bright) probFor = null;  // the AI model choice depends on it
     bright = isBright;
     $('polarity').querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String((b.dataset.v === 'bright') === isBright)));
   }

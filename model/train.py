@@ -8,9 +8,12 @@ v2 adds synthetic bright-field TEM images with exact masks (model/synth.py, --sy
 copies of the ArdaGen images (--invert P), so the model also sees dark particles on a bright background.
 --extra DIR adds images/ + masks/ with binary masks (e.g. NanoAnalyzer) for experiments; --extra-only picks names.
 
+--carbon N trains the "carbon" model instead: dark particles on grainy carbon (model/synth_carbon.py), plus the real
+ArdaGen images turned so that particles are always dark, plus 78 real Pd/C images with --pdc. --init starts from existing weights.
+
 Usage: python3 model/train.py /path/to/ardagen_repo out_dir [--iters 3000] [--synth 300] [--invert 0.3]
 """
-import argparse, glob, json, os, random, time
+import argparse, glob, json, multiprocessing, os, random, time
 import numpy as np
 import torch, torch.nn as nn, torch.nn.functional as F
 from PIL import Image, ImageDraw
@@ -101,9 +104,9 @@ def sample(data, names, size=256):
     return img, lab
 
 
-def loss_fn(logits, lab):
+def loss_fn(logits, lab, pos_weight=3.0):
     p = torch.sigmoid(logits)
-    bce = F.binary_cross_entropy_with_logits(logits, lab, pos_weight=torch.tensor([3.0, 3.0]).view(1, 2, 1, 1))
+    bce = F.binary_cross_entropy_with_logits(logits, lab, pos_weight=torch.tensor(pos_weight))
     inter = (p * lab).sum((2, 3)); dice = 1 - (2 * inter + 1) / (p.sum((2, 3)) + lab.sum((2, 3)) + 1)
     return bce + dice.mean()
 
@@ -119,6 +122,10 @@ def predict(model, img):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('src'); ap.add_argument('out'); ap.add_argument('--iters', type=int, default=3000)
     ap.add_argument('--synth', type=int, default=0); ap.add_argument('--invert', type=float, default=0.0)
+    ap.add_argument('--carbon', type=int, default=0); ap.add_argument('--init')
+    ap.add_argument('--pdc', help='nNPipe_resources folder (Zenodo 7024893, CC BY 4.0), used with --carbon')
+    ap.add_argument('--pos-weight', type=float, default=3.0, help='lower = fewer false particles, more misses')
+    ap.add_argument('--bf16', action='store_true', help='bfloat16 forward pass: about 3x faster on CPUs with AMX')
     ap.add_argument('--psdi'); ap.add_argument('--psdi-n', type=int, default=400)
     ap.add_argument('--extra'); ap.add_argument('--extra-only'); ap.add_argument('--threads', type=int, default=4)
     a = ap.parse_args(); os.makedirs(a.out, exist_ok=True)
@@ -126,6 +133,23 @@ if __name__ == '__main__':
     data = load(a.src)
     train = [n for n in data if n not in TEST]
     pools = [(train, 1.0)]
+    if a.carbon:
+        import synth_carbon
+        dark = []
+        for n in train:
+            d = data[n]
+            if d['img'][d['fg']].mean() < d['img'].mean(): dark.append(n)
+            else: d['img'] = -d['img']
+        with multiprocessing.Pool(a.threads) as pool:
+            for i, d in enumerate(pool.imap(synth_carbon.make_seeded, range(a.carbon))): data[f'c:{i}'] = d
+        pools = [(dark, 0.3), ([n for n in train if n not in dark], 0.2), ([f'c:{i}' for i in range(a.carbon)], 0.5)]
+        if a.pdc:
+            import coco, pdc
+            real = pdc.names(a.pdc, 'train')
+            for i, f in enumerate(real):
+                im, lab = pdc.read(f, 1600 if i % 2 else 1024)
+                data[f] = dict(img=normalize(np.asarray(im, np.float32)), fg=lab > 0, core=coco.cores(lab), boxes=[])
+            pools.append((real, 0.6))
     if a.synth:
         import synth
         for i in range(a.synth): data[f's:{i}'] = synth.make()
@@ -156,7 +180,10 @@ if __name__ == '__main__':
         img, lab = sample(data, p)
         if a.invert and p is train and random.random() < a.invert: img = -img
         return img, lab
-    model = UNet(16); opt = torch.optim.AdamW(model.parameters(), 2e-3, weight_decay=1e-4)
+    model = UNet(16)
+    if a.init: model.load_state_dict(torch.load(a.init, map_location='cpu'))
+    model = model.to(memory_format=torch.channels_last)
+    opt = torch.optim.AdamW(model.parameters(), 2e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, total_steps=a.iters)
     print(sum(p.numel() for p in model.parameters()), 'parameters', flush=True)
     t0 = time.time(); run = 0
@@ -164,7 +191,8 @@ if __name__ == '__main__':
         model.train()
         batch = [draw() for _ in range(8)]
         x = torch.stack([b[0] for b in batch]); y = torch.stack([b[1] for b in batch])
-        loss = loss_fn(model(x), y)
+        with torch.autocast('cpu', torch.bfloat16, enabled=a.bf16): logits = model(x.to(memory_format=torch.channels_last))
+        loss = loss_fn(logits.float(), y, a.pos_weight)
         opt.zero_grad(); loss.backward(); opt.step(); sched.step()
         run = 0.98 * run + 0.02 * loss.item() if it > 1 else loss.item()
         if it % 100 == 0:

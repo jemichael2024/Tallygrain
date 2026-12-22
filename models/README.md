@@ -15,6 +15,17 @@ Not used for training: EMPS (by256/emps). Its repository is MIT, but the images 
 
 Tried on 2026-11-20 and not shipped (results in [docs/accuracy.md](../docs/accuracy.md)): adding 400 synthetic gold TEM images from the PSDI dataset (CC BY 4.0, record sgvf0-j3g53, which would be shippable with attribution), our own synthetic bright-field images (`model/synth.py`), and brightness-inverted catalyst images. These fixed gold sizing but cut catalyst accuracy, so v1 stays. NanoAnalyzer images (GPL-3.0) are used only for testing, because training a no-licence app's model on GPL data is legally unclear.
 
+## Carbon model (`tallygrain-unet-carbon.onnx`, added 2026-12-21)
+
+Same architecture. AI mode uses it for dark particles on a grainy support, such as Pt/C or Pd/C in bright-field TEM. Scores are in docs/accuracy.md.
+
+| | |
+|---|---|
+| Training data | 78 of the 96 experimental Pd/C images of the **nNPipe resources**: Treder, K. P.; Huang, C.; Bell, C. G.; Slater, T. J. A.; Schuster, M. E.; Özkaya, D.; Kim, J. S.; Kirkland, A. I., Zenodo record [7024893](https://zenodo.org/records/7024893) (2022), licence **CC BY 4.0** (images resized to 1600 or 1024 px). Plus ArdaGen as above (MIT), brightness-inverted where particles are bright, plus 400 synthetic images from `model/synth_carbon.py` (ours). |
+| Held out | The other 18 Pd/C images (all 400kX images and the last ten 300kX images), and the 7 ArdaGen images above |
+| Commands | `python3 model/train.py <ardagen> c1 --carbon 400 --bf16 --init <supported weights.pt> --iters 1500`, then `python3 model/train.py <ardagen> c2 --carbon 400 --pdc <nNPipe_resources> --pos-weight 1.5 --bf16 --init c1/unet.pt --iters 2000` |
+| Licence of the weights | Derived from MIT and CC BY 4.0 data. Redistribution requires the attribution above. |
+
 ## Dispersed model (`tallygrain-unet-dispersed.onnx`, added 2026-11-20)
 
 This model has the same architecture as the main one. AI mode uses it for separate particles on a clean film. In Auto mode, the app picks between the two models per image (see docs/accuracy.md).

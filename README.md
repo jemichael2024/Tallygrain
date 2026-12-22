@@ -21,7 +21,7 @@ python3 -m http.server 8000
 
 Opening `index.html` straight from disk also works for your own uploads, but the sample menu needs a server because browsers block pixel reads from local files. Everything runs client-side; images never leave the browser.
 
-Two detection methods: **Threshold** (default; best on clean TEM/SEM with dispersed particles) and **AI model** (a small U-Net run in the browser with ONNX Runtime Web; best on STEM images of particles on catalyst supports). See [docs/accuracy.md](docs/accuracy.md) for when each wins.
+Two detection methods: **Threshold** (default; best on clean TEM/SEM with dispersed particles) and **AI model** (a small U-Net run in the browser with ONNX Runtime Web; best on particles on catalyst supports, in STEM or bright-field TEM). See [docs/accuracy.md](docs/accuracy.md) for when each wins.
 
 The app has a settings sidebar (scale, polarity, threshold, filters), a zoomable viewer with hover read-outs and hand-correction tools, and a results panel with summary stats, histogram, a per-particle table, and CSV/PNG export. `about.html` is the original landing page.
 
@@ -87,6 +87,7 @@ bench/                benchmark scripts
 - [x] Background flattening for uneven illumination
 - [x] Trained segmentation model (AI mode) for particles on supports
 - [x] Second AI model for dispersed particles (bright-field gold TEM), picked automatically per image
+- [x] Third AI model for dark particles on grainy carbon (bright-field Pt/C, Pd/C)
 - [ ] Size filter / two-population view for bimodal samples
 - [x] Read the scale bar automatically (bar + OCR label, user confirms; see docs/accuracy.md)
 - [ ] Batch mode: many images in, one combined distribution out

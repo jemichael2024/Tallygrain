@@ -3,6 +3,7 @@
 const A=require('../js/analysis.js'),fs=require('fs'),S=process.argv[2],flatten=process.argv.includes('--flatten'),split=!process.argv.includes('nosplit');
 const arg=k=>{const i=process.argv.indexOf(k);return i>0?process.argv[i+1]:null};
 const probDir=arg('--prob'),only=arg('--only')?arg('--only').split(','):null;
+const picks=probDir&&fs.existsSync(probDir+'/picks.json')?JSON.parse(fs.readFileSync(probDir+'/picks.json')):{};  // from pick_auto.js
 const probFor=(n,m)=>{if(!probDir)return null;const p=new Float32Array(fs.readFileSync(probDir+'/'+n+'.prob').buffer.slice(0)),N=m.w*m.h;return {fg:p.subarray(0,N),core:p.subarray(N,2*N)}};
 
 // A detection matches a labelled particle when their bounding boxes overlap with IoU >= 0.5.
@@ -11,7 +12,7 @@ const meta=JSON.parse(fs.readFileSync(S+'/meta.json'));let T={gt:0,fe:0,m:0},err
 for(const [n,m] of Object.entries(meta)){
  if(only&&!only.includes(n))continue;
  const d=new Uint8ClampedArray(fs.readFileSync(S+'/'+n+'.raw'));
- const r=A.analyze(d,m.w,m.h,{nmPerPx:1,bright:m.bright,minArea:4,elongMax:1.5,solidityMin:0.85,cropPct:0,flatten,split,splitStrength:1,prob:probFor(n,m)});
+ const r=A.analyze(d,m.w,m.h,{nmPerPx:1,bright:m.bright,minArea:4,elongMax:1.5,solidityMin:0.85,cropPct:0,flatten,split,splitStrength:1,prob:probFor(n,m),minCore:picks[n]==='carbon'?A.CARBON_MIN_CORE:0});
  const gt=m.boxes.filter(([x,y,w,h])=>x-w/2>1&&y-h/2>1&&x+w/2<m.w-1&&y+h/2<m.h-1).map(([x,y,w,h])=>({x,y,w,h,d:Math.sqrt(w*h),used:false}));
  const fe=r.comps.filter(c=>c.cls==='ok');let mt=0;
  for(const c of fe){let best=null,bd=1e9;for(const g of gt){if(g.used)continue;const iou=boxIoU(c.bbox,g);if(iou>=0.5&&-iou<bd){bd=-iou;best=g}}
